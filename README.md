@@ -79,13 +79,13 @@ Integrating KaiGoBiz into your e-commerce or custom website takes just **1 line 
 
 ```html
 <!-- Include KaiGoBiz Widget Script -->
-<script src="http://localhost:3000/kaigobiz.js"></script>
+<script src="https://kaigobiz-production.up.railway.app/kaigobiz.js"></script>
 
 <script>
   // Trigger checkout modal on button click
   document.getElementById('pay-btn').addEventListener('click', () => {
     KaiGoBiz.checkout({
-      endpoint: "http://localhost:3000",
+      endpoint: "https://kaigobiz-production.up.railway.app",
       orderId: "INV-2026-001",
       amount: 50000,
       onSuccess: (payment) => {
