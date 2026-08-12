@@ -69,7 +69,7 @@ npm run server
 npm run dev
 ```
 
-`npm run dev` now proxies `/api/*` requests to `http://localhost:3000`, so OTP and status checks work during local development.
+`npm run dev` now proxies `/api/*` requests to `https://kaigobiz-production.up.railway.app`, so OTP and status checks use production API.
 
 ---
 
