@@ -11,13 +11,26 @@ interface TransactionItem {
 let currentOtpToken = '';
 let currentPhone = '';
 
+async function parseApiResponse(res: Response): Promise<any> {
+  const raw = await res.text();
+  if (!raw) return {};
+
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('Respons API tidak valid. Pastikan server berjalan normal.');
+  }
+}
+
 async function checkStatus() {
   const badge = document.getElementById('status-badge');
   const sessionInfo = document.getElementById('session-info');
 
   try {
     const res = await fetch('/api/v1/auth/status');
-    const data = await res.json();
+    const data = await parseApiResponse(res);
+
+    if (!res.ok) throw new Error(data.error || 'Gagal mengambil status server');
 
     if (data.connected && data.session) {
       if (badge) {
@@ -100,7 +113,7 @@ document.getElementById('otp-request-form')?.addEventListener('submit', async (e
       body: JSON.stringify({ phone }),
     });
 
-    const data = await res.json();
+    const data = await parseApiResponse(res);
 
     if (res.ok && data.success && data.otpToken) {
       currentOtpToken = data.otpToken;
@@ -108,7 +121,7 @@ document.getElementById('otp-request-form')?.addEventListener('submit', async (e
       showMessage(`Kode OTP telah dikirim ke ${phone}. Silakan masukkan kode OTP di bawah.`, 'success');
       if (verifyForm) verifyForm.style.display = 'flex';
     } else {
-      showMessage(data.error || 'Gagal mengirim OTP', 'error');
+      showMessage(data.error || `Gagal mengirim OTP (HTTP ${res.status})`, 'error');
     }
   } catch (err: any) {
     showMessage(err.message || 'Terjadi kesalahan jaringan', 'error');
@@ -149,7 +162,7 @@ document.getElementById('otp-verify-form')?.addEventListener('submit', async (e)
       }),
     });
 
-    const data = await res.json();
+    const data = await parseApiResponse(res);
 
     if (res.ok && data.success) {
       showMessage('Berhasil terhubung dengan sesi GoBiz!', 'success');
@@ -158,7 +171,7 @@ document.getElementById('otp-verify-form')?.addEventListener('submit', async (e)
       await checkStatus();
       await fetchTransactions();
     } else {
-      showMessage(data.error || 'Verifikasi OTP gagal', 'error');
+      showMessage(data.error || `Verifikasi OTP gagal (HTTP ${res.status})`, 'error');
     }
   } catch (err: any) {
     showMessage(err.message || 'Terjadi kesalahan jaringan', 'error');
@@ -240,7 +253,8 @@ async function fetchTransactions() {
 
   try {
     const res = await fetch('/api/v1/transactions');
-    const data = await res.json();
+    const data = await parseApiResponse(res);
+    if (!res.ok) throw new Error(data.error || 'Gagal memuat transaksi');
 
     const items: TransactionItem[] = data.transactions || [];
 
