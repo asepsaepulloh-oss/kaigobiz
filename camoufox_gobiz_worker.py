@@ -186,10 +186,32 @@ def debug_screenshot(page, path: str) -> None:
             pass
 
 
+def select_whatsapp_channel(page) -> bool:
+    wa_selectors = [
+        "button:has-text('WhatsApp')",
+        "label:has-text('WhatsApp')",
+        "[role='button']:has-text('WhatsApp')",
+        "[role='radio']:has-text('WhatsApp')",
+        "a:has-text('WhatsApp')",
+        "text=/WhatsApp/i",
+    ]
+    for sel in wa_selectors:
+        try:
+            el = page.query_selector(sel)
+            if el and el.is_visible():
+                el.click()
+                time.sleep(0.8)
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="GoBiz Camoufox OTP and silent session worker")
     parser.add_argument("phone", nargs="?", default="")
     parser.add_argument("--phone", dest="phone_flag", default="")
+    parser.add_argument("--channel", default="whatsapp")
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--command-file", default=DEFAULT_COMMAND_FILE)
     parser.add_argument("--refresh-only", action="store_true")
@@ -197,6 +219,7 @@ def main():
 
     state_file = args.state_file
     command_file = args.command_file
+    otp_channel = (args.channel or "whatsapp").strip().lower()
     raw_phone = args.phone_flag or args.phone or ""
     full_phone = format_id_phone(raw_phone)
 
@@ -213,13 +236,26 @@ def main():
         except Exception:
             pass
 
-    write_state(state_file, {"status": "starting", "pid": os.getpid(), "phone": full_phone})
+    write_state(state_file, {"status": "starting", "pid": os.getpid(), "phone": full_phone, "channel": otp_channel})
     intercepted = {}
 
     with Camoufox(headless=True, persistent_context=True, user_data_dir=profile_dir) as context:
         page = context.pages[0] if context.pages else context.new_page()
 
         def handle_response(response):
+            if "/goid/login/request" in response.url and response.status in (200, 201):
+                try:
+                    res_json = response.json()
+                    data = res_json.get("data", res_json)
+                    ch = data.get("channel")
+                    if not ch and isinstance(data.get("otp_channels"), list) and data["otp_channels"]:
+                        first_ch = data["otp_channels"][0]
+                        ch = first_ch.get("channel") if isinstance(first_ch, dict) else str(first_ch)
+                    if ch:
+                        intercepted["channel"] = str(ch)
+                except Exception:
+                    pass
+
             if "/goid/token" in response.url and response.status == 200:
                 try:
                     res_json = response.json()
@@ -250,7 +286,6 @@ def main():
                 page.goto("https://portal.gofoodmerchant.co.id/", wait_until="networkidle", timeout=20000)
             except Exception:
                 pass
-            # Allow portal SPA to run any background token refresh interceptor without submitting forms
             for _ in range(10):
                 time.sleep(1)
                 if "/auth/login" in page.url:
@@ -275,7 +310,6 @@ def main():
         except Exception:
             pass
 
-        # Avoid sending SMS OTP if the persistent Camoufox profile already holds a valid session
         if "/auth/login" not in page.url:
             existing_session = extract_browser_session(context, page, intercepted, raw_phone)
             if existing_session:
@@ -298,6 +332,11 @@ def main():
             lanjut_btn = page.query_selector("button:has-text('Lanjut')")
             if lanjut_btn:
                 lanjut_btn.click()
+
+            # Default ke WhatsApp: klik opsi WhatsApp jika muncul setelah klik Lanjut
+            time.sleep(1.5)
+            if otp_channel != "sms":
+                select_whatsapp_channel(page)
         except Exception as e:
             if "/auth/login" not in page.url:
                 existing_session = extract_browser_session(context, page, intercepted, raw_phone)
@@ -310,8 +349,20 @@ def main():
 
         try:
             page.wait_for_selector("#auth-otp-input, input[name='otp']", timeout=15000)
-            time.sleep(1)
-            write_state(state_file, {"status": "otp_sent", "pid": os.getpid(), "phone": full_phone})
+            time.sleep(0.8)
+            if otp_channel != "sms":
+                select_whatsapp_channel(page)
+            time.sleep(0.5)
+            resolved_channel = intercepted.get("channel") or ("WHATSAPP" if otp_channel != "sms" else "SMS")
+            write_state(
+                state_file,
+                {
+                    "status": "otp_sent",
+                    "pid": os.getpid(),
+                    "phone": full_phone,
+                    "channel": resolved_channel,
+                },
+            )
             debug_screenshot(page, "gobiz-otp-sent.png")
             print("OTP_SENT_READY")
             sys.stdout.flush()
