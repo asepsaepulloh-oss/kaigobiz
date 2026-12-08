@@ -14,6 +14,10 @@ DEFAULT_COMMAND_FILE = ".kaigobiz-worker-command.json"
 COOKIE_DOMAIN_FILTERS = ("gofoodmerchant.co.id", "gobiz.co.id", "gojekapi.com")
 
 
+def log(msg: str) -> None:
+    print(f"[gobiz-worker] {msg}", flush=True)
+
+
 def format_id_phone(phone: str) -> str:
     digits = re.sub(r"\D", "", phone.strip())
     digits = re.sub(r"^(?:62|0)+", "", digits)
@@ -159,8 +163,8 @@ def write_state(state_file: str, state: dict) -> None:
         except Exception:
             pass
         os.replace(tmp_path, state_file)
-    except Exception:
-        pass
+    except Exception as e:
+        log(f"gagal menulis state ({state_file}): {e}")
 
 
 def read_and_consume_command(command_file: str):
@@ -193,18 +197,41 @@ def select_whatsapp_channel(page) -> bool:
         "[role='button']:has-text('WhatsApp')",
         "[role='radio']:has-text('WhatsApp')",
         "a:has-text('WhatsApp')",
-        "text=/WhatsApp/i",
     ]
     for sel in wa_selectors:
         try:
             el = page.query_selector(sel)
             if el and el.is_visible():
                 el.click()
-                time.sleep(0.8)
+                time.sleep(0.6)
                 return True
         except Exception:
             pass
     return False
+
+
+def fill_otp_value(page, otp_code: str) -> None:
+    single_input = page.query_selector("#auth-otp-input, input[name='otp']")
+    if single_input and single_input.is_visible():
+        single_input.click()
+        time.sleep(0.2)
+        single_input.fill(otp_code)
+        return
+
+    otp_boxes = page.query_selector_all("input[autocomplete='one-time-code'], input[type='tel'], input[inputmode='numeric']")
+    visible_boxes = [el for el in otp_boxes if el.is_visible()]
+    if len(visible_boxes) >= len(otp_code) and len(otp_code) > 1:
+        for idx, ch in enumerate(otp_code):
+            visible_boxes[idx].click()
+            visible_boxes[idx].fill(ch)
+            time.sleep(0.05)
+        return
+
+    all_inputs = [el for el in page.query_selector_all("input") if el.is_visible()]
+    if all_inputs:
+        all_inputs[0].click()
+        time.sleep(0.2)
+        all_inputs[0].fill(otp_code)
 
 
 def main():
@@ -237,10 +264,12 @@ def main():
             pass
 
     write_state(state_file, {"status": "starting", "pid": os.getpid(), "phone": full_phone, "channel": otp_channel})
+    log(f"starting worker (pid={os.getpid()}, refresh_only={args.refresh_only}, channel={otp_channel})")
     intercepted = {}
 
     with Camoufox(headless=True, persistent_context=True, user_data_dir=profile_dir) as context:
         page = context.pages[0] if context.pages else context.new_page()
+        page.set_default_timeout(15000)
 
         def handle_response(response):
             if "/goid/login/request" in response.url and response.status in (200, 201):
@@ -253,6 +282,7 @@ def main():
                         ch = first_ch.get("channel") if isinstance(first_ch, dict) else str(first_ch)
                     if ch:
                         intercepted["channel"] = str(ch)
+                        log(f"intercepted OTP channel: {intercepted['channel']}")
                 except Exception:
                     pass
 
@@ -276,21 +306,22 @@ def main():
                         intercepted["refresh_token"] = ref
                         if exp_in is not None:
                             intercepted["expires_in"] = exp_in
+                        log("intercepted fresh access_token")
                 except Exception:
                     pass
 
         page.on("response", handle_response)
 
         if args.refresh_only:
+            log("navigating to portal for silent refresh...")
             try:
-                page.goto("https://portal.gofoodmerchant.co.id/", wait_until="networkidle", timeout=20000)
-            except Exception:
-                pass
+                page.goto("https://portal.gofoodmerchant.co.id/", wait_until="domcontentloaded", timeout=20000)
+            except Exception as e:
+                log(f"refresh goto warning: {e}")
+
             for _ in range(10):
                 time.sleep(1)
-                if "/auth/login" in page.url:
-                    break
-                if intercepted.get("access_token"):
+                if "/auth/login" in page.url or intercepted.get("access_token"):
                     break
 
             if "/auth/login" in page.url:
@@ -305,10 +336,11 @@ def main():
             write_state(state_file, {"status": "success", "session": session})
             return
 
+        log("navigating to login page...")
         try:
-            page.goto("https://portal.gofoodmerchant.co.id/auth/login", wait_until="networkidle", timeout=20000)
-        except Exception:
-            pass
+            page.goto("https://portal.gofoodmerchant.co.id/auth/login", wait_until="domcontentloaded", timeout=20000)
+        except Exception as e:
+            log(f"login goto warning: {e}")
 
         if "/auth/login" not in page.url:
             existing_session = extract_browser_session(context, page, intercepted, raw_phone)
@@ -319,23 +351,31 @@ def main():
 
         try:
             cookie_btn = page.query_selector("#onetrust-accept-btn-handler")
-            if cookie_btn:
+            if cookie_btn and cookie_btn.is_visible():
                 cookie_btn.click()
-                time.sleep(0.5)
+                time.sleep(0.4)
         except Exception:
             pass
 
         try:
-            page.wait_for_selector("input[name='phone']", timeout=12000)
-            page.fill("input[name='phone']", full_phone)
-            time.sleep(0.5)
+            log("waiting for phone input...")
+            phone_el = page.wait_for_selector("input[name='phone']", timeout=12000)
+            phone_el.fill(full_phone)
+            time.sleep(0.3)
+
+            if otp_channel != "sms":
+                select_whatsapp_channel(page)
+
             lanjut_btn = page.query_selector("button:has-text('Lanjut')")
             if lanjut_btn:
+                log("clicking Lanjut...")
                 lanjut_btn.click()
+            else:
+                page.keyboard.press("Enter")
 
-            # Default ke WhatsApp: klik opsi WhatsApp jika muncul setelah klik Lanjut
-            time.sleep(1.5)
-            if otp_channel != "sms":
+            # Jika pemilih channel muncul setelah klik Lanjut, pilih WhatsApp sekali saja
+            time.sleep(1.2)
+            if otp_channel != "sms" and not page.query_selector("#auth-otp-input, input[name='otp']"):
                 select_whatsapp_channel(page)
         except Exception as e:
             if "/auth/login" not in page.url:
@@ -348,11 +388,8 @@ def main():
             return
 
         try:
-            page.wait_for_selector("#auth-otp-input, input[name='otp']", timeout=15000)
-            time.sleep(0.8)
-            if otp_channel != "sms":
-                select_whatsapp_channel(page)
-            time.sleep(0.5)
+            log("waiting for OTP input...")
+            page.wait_for_selector("#auth-otp-input, input[name='otp'], input[autocomplete='one-time-code']", timeout=15000)
             resolved_channel = intercepted.get("channel") or ("WHATSAPP" if otp_channel != "sms" else "SMS")
             write_state(
                 state_file,
@@ -364,8 +401,8 @@ def main():
                 },
             )
             debug_screenshot(page, "gobiz-otp-sent.png")
-            print("OTP_SENT_READY")
-            sys.stdout.flush()
+            print("OTP_SENT_READY", flush=True)
+            log(f"OTP ready via {resolved_channel}")
         except Exception as e:
             error_el = page.query_selector("[role='alert'], .error, .sc-fznZeY")
             msg = error_el.inner_text() if error_el else str(e)
@@ -378,7 +415,7 @@ def main():
         while time.time() - start_wait < 180:
             cmd = read_and_consume_command(command_file)
             if cmd and cmd.get("otp"):
-                otp_received = str(cmd.get("otp")).strip()
+                otp_received = re.sub(r"\D", "", str(cmd.get("otp"))).strip()
                 break
             time.sleep(0.5)
 
@@ -387,37 +424,32 @@ def main():
             return
 
         write_state(state_file, {"status": "verifying"})
+        log("submitting OTP...")
 
         try:
-            otp_input = page.query_selector("#auth-otp-input, input[name='otp']")
-            if not otp_input:
-                otp_inputs = page.query_selector_all("input")
-                if otp_inputs:
-                    otp_input = otp_inputs[0]
-
-            if otp_input:
-                otp_input.click()
-                time.sleep(0.2)
-                otp_input.fill(otp_received)
-                time.sleep(0.5)
+            fill_otp_value(page, otp_received)
+            time.sleep(0.4)
 
             verify_btn = (
                 page.query_selector("#verify-otp-button")
                 or page.query_selector("button:has-text('Masuk')")
                 or page.query_selector("button[type='submit']")
             )
-            if verify_btn:
+            if verify_btn and verify_btn.is_enabled():
                 verify_btn.click()
             else:
                 page.keyboard.press("Enter")
 
-            time.sleep(5)
+            for _ in range(10):
+                time.sleep(0.5)
+                if intercepted.get("access_token") or "/auth/login" not in page.url:
+                    break
 
             session = extract_browser_session(context, page, intercepted, raw_phone)
             if session:
                 write_state(state_file, {"status": "success", "session": session})
                 debug_screenshot(page, "gobiz-login-success.png")
-                print("LOGIN_SUCCESS")
+                print("LOGIN_SUCCESS", flush=True)
                 return
 
             err_el = page.query_selector("[role='alert'], .error, .sc-fznZeY, .toast")
