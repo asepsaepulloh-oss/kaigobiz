@@ -17,11 +17,14 @@ const manager = getSessionManager(storage);
 const client = new GoBizClient();
 
 const WORKER_SCRIPT = path.join(process.cwd(), 'camoufox_gobiz_worker.py');
+const REQUEST_OTP_TIMEOUT_MS = 60_000;
+const VERIFY_OTP_TIMEOUT_MS = 45_000;
 
 let activeWorker: ChildProcess | null = null;
 let activeStateFile: string | null = null;
 let activeCommandFile: string | null = null;
 let pendingDeviceId: string | null = null;
+let workerBusy = false;
 
 function cleanupIpcFiles() {
   for (const file of [activeStateFile, activeCommandFile]) {
@@ -33,6 +36,19 @@ function cleanupIpcFiles() {
   }
   activeStateFile = null;
   activeCommandFile = null;
+}
+
+function cleanupProfileLocks(profileDir: string) {
+  if (!fs.existsSync(profileDir)) return;
+  const lockNames = ['.parentlock', 'parent.lock', 'lock', 'SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+  for (const name of lockNames) {
+    const target = path.join(profileDir, name);
+    if (fs.existsSync(target)) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {}
+    }
+  }
 }
 
 function terminateActiveWorker() {
@@ -48,6 +64,7 @@ function terminateActiveWorker() {
       } catch {}
     }, 500).unref?.();
   }
+  workerBusy = false;
   setInteractiveLoginActive(false);
   cleanupIpcFiles();
 }
@@ -211,6 +228,13 @@ let verifyFailCount = 0;
 let verifyWindowStart = 0;
 
 auth.post('/request-otp', async (c) => {
+  if (workerBusy) {
+    return c.json(
+      { error: 'Proses login OTP sedang berjalan. Tunggu hingga selesai atau panggil logout terlebih dahulu.' },
+      409
+    );
+  }
+
   let body: any;
   try {
     body = await c.req.json();
@@ -301,20 +325,16 @@ auth.post('/request-otp', async (c) => {
     }
   }
 
-  // Fallback to Camoufox worker managed via ChildProcess handle
+  workerBusy = true;
+  let lastExitCode: number | null = null;
+
   try {
     terminateActiveWorker();
+    workerBusy = true;
     setInteractiveLoginActive(true);
 
     const profileDir = path.join(process.cwd(), '.camoufox-profile');
-    for (const lockFile of ['.parentlock', 'lock']) {
-      const lockPath = path.join(profileDir, lockFile);
-      if (fs.existsSync(lockPath)) {
-        try {
-          fs.unlinkSync(lockPath);
-        } catch {}
-      }
-    }
+    cleanupProfileLocks(profileDir);
 
     const nonce = crypto.randomUUID();
     const stateFile = path.join(os.tmpdir(), `kaigobiz_worker_state_${nonce}.json`);
@@ -326,19 +346,31 @@ auth.post('/request-otp', async (c) => {
       'python3',
       [WORKER_SCRIPT, cleanPhone, '--state-file', stateFile, '--command-file', commandFile],
       {
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'pipe'],
       }
     );
     activeWorker = worker;
-    worker.on('exit', () => {
+
+    worker.stdout?.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) console.log('[Camoufox Worker]', text);
+    });
+    worker.stderr?.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) console.error('[Camoufox Worker ERR]', text);
+    });
+
+    worker.on('exit', (code) => {
+      lastExitCode = code;
       if (activeWorker === worker) {
         activeWorker = null;
+        workerBusy = false;
         setInteractiveLoginActive(false);
       }
     });
 
     const startTime = Date.now();
-    while (Date.now() - startTime < 30000) {
+    while (Date.now() - startTime < REQUEST_OTP_TIMEOUT_MS) {
       await new Promise((r) => setTimeout(r, 600));
       if (fs.existsSync(stateFile)) {
         try {
@@ -360,6 +392,7 @@ auth.post('/request-otp', async (c) => {
           }
           if (state.status === 'otp_sent') {
             await recordOtpRequest(storage, cleanPhone);
+            workerBusy = false;
             return c.json({
               success: true,
               otpToken: 'camoufox_worker_' + nonce,
@@ -378,7 +411,8 @@ auth.post('/request-otp', async (c) => {
     }
 
     terminateActiveWorker();
-    return c.json({ error: 'Batas waktu meminta OTP terlampaui (timeout)' }, 504);
+    const detail = lastExitCode !== null && lastExitCode !== 0 ? ` (worker keluar dengan kode ${lastExitCode})` : '';
+    return c.json({ error: `Batas waktu meminta OTP terlampaui${detail}` }, 504);
   } catch (err: any) {
     terminateActiveWorker();
     return c.json({ error: 'Gagal menjalankan worker login: ' + (err.message || 'Error') }, 500);
@@ -433,6 +467,7 @@ auth.post('/verify-otp', async (c) => {
 
   const stateFile = activeStateFile;
   const commandFile = activeCommandFile;
+  workerBusy = true;
 
   try {
     const tmpCmd = `${commandFile}.tmp`;
@@ -440,14 +475,14 @@ auth.post('/verify-otp', async (c) => {
     fs.renameSync(tmpCmd, commandFile);
 
     const startTime = Date.now();
-    while (Date.now() - startTime < 35000) {
+    while (Date.now() - startTime < VERIFY_OTP_TIMEOUT_MS) {
       await new Promise((r) => setTimeout(r, 600));
       if (fs.existsSync(stateFile)) {
         try {
           const state = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
           if (state.status === 'success') {
-            verifyFailCount = 0;
             if (state.session) {
+              verifyFailCount = 0;
               try {
                 const profile = await client.fetchUserProfile(state.session);
                 if (profile) {
@@ -465,12 +500,17 @@ auth.post('/verify-otp', async (c) => {
               terminateActiveWorker();
               return c.json({ success: true, session: safeSession });
             }
+
             const session = await manager.getSession();
             terminateActiveWorker();
             if (session) {
+              verifyFailCount = 0;
               return c.json({ success: true, session: sanitizeSession(session) });
             }
+            verifyFailCount++;
+            return c.json({ error: 'Login berhasil namun data sesi tidak ditemukan.' }, 500);
           }
+
           if (state.status === 'error') {
             verifyFailCount++;
             const msg = state.message || 'Verifikasi OTP gagal';
@@ -478,6 +518,9 @@ auth.post('/verify-otp', async (c) => {
             return c.json({ error: msg }, 400);
           }
         } catch {}
+      }
+      if (!activeWorker) {
+        break;
       }
     }
 
