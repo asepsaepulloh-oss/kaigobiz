@@ -4,7 +4,12 @@ import { GoBizClient, formatGoBizPhone } from '../../core/gobiz-client';
 import { setInteractiveLoginActive } from '../../core/browser-refresh';
 import { checkOtpRequestAllowed, recordOtpRequest } from '../../core/otp-guard';
 import { getStorage } from '../../core/storage';
-import { SessionData } from '../../core/storage/storage.interface';
+import { GatewayUser, SessionData } from '../../core/storage/storage.interface';
+import {
+  authenticateGatewayUser,
+  registerGatewayUser,
+  rotateUserApiKey,
+} from '../../core/user-auth';
 import { ChildProcess, spawn } from 'child_process';
 import crypto from 'crypto';
 import path from 'path';
@@ -13,29 +18,47 @@ import os from 'os';
 
 const auth = new Hono();
 const storage = getStorage();
-const manager = getSessionManager(storage);
 const client = new GoBizClient();
 
 const WORKER_SCRIPT = path.join(process.cwd(), 'camoufox_gobiz_worker.py');
 const REQUEST_OTP_TIMEOUT_MS = 60_000;
 const VERIFY_OTP_TIMEOUT_MS = 45_000;
 
-let activeWorker: ChildProcess | null = null;
-let activeStateFile: string | null = null;
-let activeCommandFile: string | null = null;
-let pendingDeviceId: string | null = null;
-let workerBusy = false;
+interface WorkerSlot {
+  worker: ChildProcess | null;
+  stateFile: string | null;
+  commandFile: string | null;
+  pendingDeviceId: string | null;
+  busy: boolean;
+}
 
-function cleanupIpcFiles() {
-  for (const file of [activeStateFile, activeCommandFile]) {
+const workerSlots = new Map<string, WorkerSlot>();
+
+function getWorkerSlot(slotKey: string): WorkerSlot {
+  let slot = workerSlots.get(slotKey);
+  if (!slot) {
+    slot = {
+      worker: null,
+      stateFile: null,
+      commandFile: null,
+      pendingDeviceId: null,
+      busy: false,
+    };
+    workerSlots.set(slotKey, slot);
+  }
+  return slot;
+}
+
+function cleanupIpcFiles(slot: WorkerSlot) {
+  for (const file of [slot.stateFile, slot.commandFile]) {
     if (file && fs.existsSync(file)) {
       try {
         fs.unlinkSync(file);
       } catch {}
     }
   }
-  activeStateFile = null;
-  activeCommandFile = null;
+  slot.stateFile = null;
+  slot.commandFile = null;
 }
 
 function cleanupProfileLocks(profileDir: string) {
@@ -51,10 +74,11 @@ function cleanupProfileLocks(profileDir: string) {
   }
 }
 
-function terminateActiveWorker() {
-  if (activeWorker) {
-    const proc = activeWorker;
-    activeWorker = null;
+function terminateActiveWorker(slotKey: string) {
+  const slot = getWorkerSlot(slotKey);
+  if (slot.worker) {
+    const proc = slot.worker;
+    slot.worker = null;
     try {
       proc.kill('SIGTERM');
     } catch {}
@@ -64,14 +88,17 @@ function terminateActiveWorker() {
       } catch {}
     }, 500).unref?.();
   }
-  workerBusy = false;
-  setInteractiveLoginActive(false);
-  cleanupIpcFiles();
+  slot.busy = false;
+  const anyBusy = Array.from(workerSlots.values()).some((s) => s.busy);
+  setInteractiveLoginActive(anyBusy);
+  cleanupIpcFiles(slot);
 }
 
 export function sanitizeSession(session: SessionData | null) {
   if (!session) return null;
   return {
+    id: session.id,
+    label: session.label,
     phone_number: session.phone_number,
     email: (session as any).email,
     outlet_name: session.outlet_name,
@@ -85,7 +112,274 @@ export function sanitizeSession(session: SessionData | null) {
   };
 }
 
+function extractApiKeyFromRequest(c: any): string {
+  const headerKey = c.req.header('X-API-Key')?.trim();
+  if (headerKey) return headerKey;
+  const authHeader = c.req.header('Authorization')?.trim() || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+async function resolveRequestContext(c: any): Promise<{
+  user: GatewayUser | null;
+  sessionId?: string;
+  slotKey: string;
+}> {
+  const ctxUser = c.get?.('currentUser') as GatewayUser | undefined;
+  let user: GatewayUser | null = ctxUser || null;
+
+  if (!user) {
+    const apiKey = extractApiKeyFromRequest(c);
+    if (apiKey && storage.getUserByApiKey) {
+      user = await storage.getUserByApiKey(apiKey);
+    }
+  }
+
+  const requestedSessionId =
+    c.req.header('X-Session-Id')?.trim() ||
+    c.req.query('sessionId')?.trim() ||
+    undefined;
+
+  const sessionId = requestedSessionId || user?.activeSessionId || undefined;
+  const slotKey = user ? `user:${user.id}` : 'global';
+  return { user, sessionId, slotKey };
+}
+
+function getScopedManager(user: GatewayUser | null, sessionId?: string) {
+  return getSessionManager(storage, user ? { userId: user.id, sessionId } : undefined);
+}
+
+async function persistSessionForContext(
+  user: GatewayUser | null,
+  sessionData: SessionData,
+  options?: { sessionId?: string; label?: string; setActive?: boolean }
+): Promise<SessionData> {
+  if (user && storage.saveUserSession) {
+    const entry = await storage.saveUserSession(user.id, sessionData, {
+      sessionId: options?.sessionId || sessionData.id,
+      label: options?.label,
+      setActive: options?.setActive ?? true,
+    });
+    if (entry) {
+      const mgr = getScopedManager(user, entry.id);
+      await mgr.saveSession(entry.session);
+      return entry.session;
+    }
+  }
+  const mgr = getScopedManager(null);
+  await mgr.saveSession(sessionData);
+  return sessionData;
+}
+
+/* ==========================================================================
+   User Registration, Login & API Key Endpoints
+   ========================================================================== */
+
+auth.post('/user/register', async (c) => {
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+
+  const username = String(body?.username || '').trim();
+  const password = String(body?.password || '');
+
+  const result = await registerGatewayUser(storage, username, password);
+  if (!result.ok) {
+    return c.json({ success: false, error: result.error }, 400);
+  }
+
+  return c.json({
+    success: true,
+    user: {
+      id: result.user.id,
+      username: result.user.username,
+      activeSessionId: result.user.activeSessionId,
+      createdAt: result.user.createdAt,
+    },
+    apiKey: result.user.apiKey,
+    message: 'Akun berhasil dibuat. Simpan API Key Anda untuk akses dashboard dan integrasi API.',
+  });
+});
+
+auth.post('/user/login', async (c) => {
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+
+  const username = String(body?.username || '').trim();
+  const password = String(body?.password || '');
+  if (!username || !password) {
+    return c.json({ success: false, error: 'Username dan password wajib diisi' }, 400);
+  }
+
+  const user = await authenticateGatewayUser(storage, username, password);
+  if (!user) {
+    return c.json({ success: false, error: 'Username atau password salah' }, 401);
+  }
+
+  return c.json({
+    success: true,
+    user: {
+      id: user.id,
+      username: user.username,
+      activeSessionId: user.activeSessionId,
+      createdAt: user.createdAt,
+    },
+    apiKey: user.apiKey,
+    message: `Selamat datang kembali, ${user.username}!`,
+  });
+});
+
+auth.get('/user/me', async (c) => {
+  const { user } = await resolveRequestContext(c);
+  if (!user) {
+    return c.json({ authenticatedUser: false, mode: 'global' });
+  }
+  return c.json({
+    authenticatedUser: true,
+    mode: 'user',
+    user: {
+      id: user.id,
+      username: user.username,
+      activeSessionId: user.activeSessionId,
+      apiKey: user.apiKey,
+      createdAt: user.createdAt,
+    },
+  });
+});
+
+auth.post('/user/rotate-key', async (c) => {
+  const { user } = await resolveRequestContext(c);
+  if (!user) {
+    return c.json({ error: 'Endpoint ini memerlukan login akun user.' }, 401);
+  }
+  const newKey = await rotateUserApiKey(storage, user.id);
+  if (!newKey) {
+    return c.json({ error: 'Gagal memperbarui API key user.' }, 500);
+  }
+  return c.json({
+    success: true,
+    apiKey: newKey,
+    message: 'API Key baru berhasil dibuat. API Key lama sudah tidak berlaku.',
+  });
+});
+
+/* ==========================================================================
+   Multi-Session Management Endpoints
+   ========================================================================== */
+
+auth.get('/sessions', async (c) => {
+  const { user } = await resolveRequestContext(c);
+  if (!user || !storage.listUserSessions) {
+    const single = await getScopedManager(null).getSession();
+    return c.json({
+      multiSession: false,
+      activeSessionId: single?.id || 'default',
+      sessions: single
+        ? [
+            {
+              id: single.id || 'default',
+              label: single.outlet_name || single.email || single.phone_number || 'Default Session',
+              isActive: true,
+              session: sanitizeSession(single),
+            },
+          ]
+        : [],
+    });
+  }
+
+  const entries = await storage.listUserSessions(user.id);
+  const items = await Promise.all(
+    entries.map(async (entry) => {
+      const mgr = getScopedManager(user, entry.id);
+      const isHardExpired = mgr.isHardExpired(entry.session);
+      const connected = !isHardExpired && !mgr.needsRelogin;
+      return {
+        id: entry.id,
+        label: entry.label,
+        isActive: entry.isActive,
+        connected,
+        needs_relogin: mgr.needsRelogin,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+        session: sanitizeSession(entry.session),
+      };
+    })
+  );
+
+  return c.json({
+    multiSession: true,
+    activeSessionId: user.activeSessionId || items[0]?.id || null,
+    sessions: items,
+  });
+});
+
+auth.post('/sessions/switch', async (c) => {
+  const { user } = await resolveRequestContext(c);
+  if (!user || !storage.setActiveUserSession) {
+    return c.json({ error: 'Multi-session memerlukan akun user yang login.' }, 400);
+  }
+
+  let body: any;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body' }, 400);
+  }
+
+  const sessionId = String(body?.sessionId || '').trim();
+  if (!sessionId) {
+    return c.json({ error: 'sessionId wajib diisi' }, 400);
+  }
+
+  const ok = await storage.setActiveUserSession(user.id, sessionId);
+  if (!ok) {
+    return c.json({ error: 'Sesi tidak ditemukan' }, 404);
+  }
+
+  return c.json({
+    success: true,
+    activeSessionId: sessionId,
+    message: 'Sesi aktif berhasil diganti.',
+  });
+});
+
+auth.delete('/sessions/:sessionId', async (c) => {
+  const { user } = await resolveRequestContext(c);
+  const sessionId = c.req.param('sessionId');
+  if (!user || !storage.deleteUserSession) {
+    return c.json({ error: 'Multi-session memerlukan akun user yang login.' }, 400);
+  }
+
+  const mgr = getScopedManager(user, sessionId);
+  await mgr.clearSession();
+  const ok = await storage.deleteUserSession(user.id, sessionId);
+  if (!ok) {
+    return c.json({ error: 'Sesi tidak ditemukan' }, 404);
+  }
+
+  return c.json({
+    success: true,
+    message: 'Sesi berhasil dihapus.',
+  });
+});
+
+/* ==========================================================================
+   Active GoBiz Session Status, Refresh, Profile & Logout
+   ========================================================================== */
+
 auth.get('/status', async (c) => {
+  const { user, sessionId } = await resolveRequestContext(c);
+  const manager = getScopedManager(user, sessionId);
+
   let session = await manager.refreshIfNeeded();
   if (!session) {
     session = await manager.getSession();
@@ -106,23 +400,29 @@ auth.get('/status', async (c) => {
           session.kyc_status = profile.kyc_status || session.kyc_status;
           session.features = profile.features || session.features;
           session.updated_at = new Date().toISOString();
-          await storage.saveSession(session);
+          await persistSessionForContext(user, session, { sessionId: session.id || sessionId });
         }
       } catch {}
     }
   }
 
   const health = await manager.getAuthHealth();
+  const sessions = user && storage.listUserSessions ? await storage.listUserSessions(user.id) : [];
 
   return c.json({
     connected,
     needs_relogin: manager.needsRelogin,
+    user: user ? { id: user.id, username: user.username, activeSessionId: user.activeSessionId } : null,
+    sessionCount: sessions.length,
     session: sanitizeSession(session),
     health,
   });
 });
 
 auth.post('/refresh', async (c) => {
+  const { user, sessionId } = await resolveRequestContext(c);
+  const manager = getScopedManager(user, sessionId);
+
   const existing = await manager.getSession();
   if (!existing) {
     return c.json({ error: 'Belum ada sesi GoBiz tersimpan. Silakan login terlebih dahulu.' }, 404);
@@ -178,6 +478,9 @@ auth.post('/refresh', async (c) => {
 });
 
 auth.post('/refresh-profile', async (c) => {
+  const { user, sessionId } = await resolveRequestContext(c);
+  const manager = getScopedManager(user, sessionId);
+
   const session = (await manager.refreshIfNeeded()) || (await manager.getSession());
   if (!session || manager.isHardExpired(session) || manager.needsRelogin) {
     return c.json({ error: 'Sesi GoBiz tidak aktif' }, 401);
@@ -197,7 +500,7 @@ auth.post('/refresh-profile', async (c) => {
     session.kyc_status = profile.kyc_status || session.kyc_status;
     session.features = profile.features || session.features;
     session.updated_at = new Date().toISOString();
-    await storage.saveSession(session);
+    await persistSessionForContext(user, session, { sessionId: session.id || sessionId });
 
     return c.json({
       success: true,
@@ -210,26 +513,41 @@ auth.post('/refresh-profile', async (c) => {
 });
 
 auth.post('/logout', async (c) => {
-  terminateActiveWorker();
-  pendingDeviceId = null;
+  const { user, sessionId, slotKey } = await resolveRequestContext(c);
+  const slot = getWorkerSlot(slotKey);
+  terminateActiveWorker(slotKey);
+  slot.pendingDeviceId = null;
+
+  const manager = getScopedManager(user, sessionId);
   await manager.clearSession();
-  const legacySessionFile = path.join(process.cwd(), '.kaigobiz-session.json');
-  if (fs.existsSync(legacySessionFile)) {
-    try {
-      fs.unlinkSync(legacySessionFile);
-    } catch {}
+
+  if (!user) {
+    const legacySessionFile = path.join(process.cwd(), '.kaigobiz-session.json');
+    if (fs.existsSync(legacySessionFile)) {
+      try {
+        fs.unlinkSync(legacySessionFile);
+      } catch {}
+    }
   }
+
   return c.json({
     success: true,
     message: 'Sesi GoBiz berhasil diputuskan.',
   });
 });
 
+/* ==========================================================================
+   GoBiz Login (Email+Password & Phone OTP) -> Adds/Updates Session
+   ========================================================================== */
+
 let verifyFailCount = 0;
 let verifyWindowStart = 0;
 
 auth.post('/request-otp', async (c) => {
-  if (workerBusy) {
+  const { user, sessionId, slotKey } = await resolveRequestContext(c);
+  const slot = getWorkerSlot(slotKey);
+
+  if (slot.busy) {
     return c.json(
       { error: 'Proses login sedang berjalan. Tunggu hingga selesai atau panggil logout terlebih dahulu.' },
       409
@@ -243,9 +561,10 @@ auth.post('/request-otp', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const { phone, email, password, force } = body || {};
+  const { phone, email, password, force, label, setActive } = body || {};
   const cleanEmail = typeof email === 'string' ? email.trim() : '';
   const rawPassword = typeof password === 'string' ? password : '';
+  const cleanLabel = typeof label === 'string' && label.trim() ? label.trim() : undefined;
   const isEmailLogin = !!cleanEmail;
 
   const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -257,6 +576,7 @@ auth.post('/request-otp', async (c) => {
     return c.json({ error: 'Password is required for email login' }, 400);
   }
 
+  const manager = getScopedManager(user, sessionId);
   const cleanNormalized = !isEmailLogin ? formatGoBizPhone(cleanPhone) : '';
   const existingSession = await manager.getSession();
   const existingNormalized = formatGoBizPhone(existingSession?.phone_number || '');
@@ -307,7 +627,7 @@ auth.post('/request-otp', async (c) => {
         const result = await client.requestOTP(cleanPhone, deviceId);
         if (result && result.otpToken) {
           await recordOtpRequest(storage, cleanPhone);
-          pendingDeviceId = result.deviceId;
+          slot.pendingDeviceId = result.deviceId;
           return c.json({ success: true, ...result });
         }
       } catch (err: any) {
@@ -337,26 +657,49 @@ auth.post('/request-otp', async (c) => {
     }
   }
 
-  workerBusy = true;
+  slot.busy = true;
   let lastExitCode: number | null = null;
 
   try {
-    terminateActiveWorker();
-    workerBusy = true;
+    terminateActiveWorker(slotKey);
+    slot.busy = true;
     setInteractiveLoginActive(true);
 
-    const profileDir = path.join(process.cwd(), '.camoufox-profile');
+    // Separate profile dir per account/user so sessions don't overwrite browser cookies
+    const accountSlug = (cleanEmail || cleanPhone || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const profileDir = user
+      ? path.join(process.cwd(), '.camoufox-profiles', user.id, accountSlug)
+      : path.join(process.cwd(), '.camoufox-profile');
     cleanupProfileLocks(profileDir);
 
     const nonce = crypto.randomUUID();
     const stateFile = path.join(os.tmpdir(), `kaigobiz_worker_state_${nonce}.json`);
     const commandFile = path.join(os.tmpdir(), `kaigobiz_worker_cmd_${nonce}.json`);
-    activeStateFile = stateFile;
-    activeCommandFile = commandFile;
+    slot.stateFile = stateFile;
+    slot.commandFile = commandFile;
 
     const workerArgs = isEmailLogin
-      ? [WORKER_SCRIPT, '--email', cleanEmail, '--state-file', stateFile, '--command-file', commandFile]
-      : [WORKER_SCRIPT, cleanPhone, '--state-file', stateFile, '--command-file', commandFile];
+      ? [
+          WORKER_SCRIPT,
+          '--email',
+          cleanEmail,
+          '--profile-dir',
+          profileDir,
+          '--state-file',
+          stateFile,
+          '--command-file',
+          commandFile,
+        ]
+      : [
+          WORKER_SCRIPT,
+          cleanPhone,
+          '--profile-dir',
+          profileDir,
+          '--state-file',
+          stateFile,
+          '--command-file',
+          commandFile,
+        ];
 
     const worker = spawn('python3', workerArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -365,7 +708,7 @@ auth.post('/request-otp', async (c) => {
         ...(isEmailLogin ? { KAIGOBIZ_LOGIN_PASSWORD: rawPassword } : {}),
       },
     });
-    activeWorker = worker;
+    slot.worker = worker;
 
     worker.stdout?.on('data', (chunk) => {
       const text = chunk.toString().trim();
@@ -378,10 +721,11 @@ auth.post('/request-otp', async (c) => {
 
     worker.on('exit', (code) => {
       lastExitCode = code;
-      if (activeWorker === worker) {
-        activeWorker = null;
-        workerBusy = false;
-        setInteractiveLoginActive(false);
+      if (slot.worker === worker) {
+        slot.worker = null;
+        slot.busy = false;
+        const anyBusy = Array.from(workerSlots.values()).some((s) => s.busy);
+        setInteractiveLoginActive(anyBusy);
       }
     });
 
@@ -396,14 +740,18 @@ auth.post('/request-otp', async (c) => {
             const restored: SessionData = {
               ...(isSameAccount && existingSession ? existingSession : {}),
               ...state.session,
+              label: cleanLabel || state.session.label,
               updated_at: new Date().toISOString(),
             };
-            await manager.saveSession(restored);
-            terminateActiveWorker();
+            const saved = await persistSessionForContext(user, restored, {
+              label: cleanLabel,
+              setActive: setActive !== false,
+            });
+            terminateActiveWorker(slotKey);
             return c.json({
               success: true,
               alreadyAuthenticated: true,
-              session: sanitizeSession(restored),
+              session: sanitizeSession(saved),
               message: 'Sesi GoBiz berhasil dipulihkan dari profil browser.',
             });
           }
@@ -412,6 +760,7 @@ auth.post('/request-otp', async (c) => {
             const sessionData: SessionData = {
               ...(isSameAccount && existingSession ? existingSession : {}),
               ...state.session,
+              label: cleanLabel || state.session.label,
               updated_at: new Date().toISOString(),
             };
             try {
@@ -426,19 +775,22 @@ auth.post('/request-otp', async (c) => {
                 sessionData.features = profile.features || sessionData.features;
               }
             } catch {}
-            await manager.saveSession(sessionData);
-            terminateActiveWorker();
+            const saved = await persistSessionForContext(user, sessionData, {
+              label: cleanLabel,
+              setActive: setActive !== false,
+            });
+            terminateActiveWorker(slotKey);
             return c.json({
               success: true,
               authenticated: true,
-              session: sanitizeSession(sessionData),
+              session: sanitizeSession(saved),
               message: 'Login GoBiz berhasil.',
             });
           }
 
           if (state.status === 'otp_sent') {
             await recordOtpRequest(storage, cleanPhone);
-            workerBusy = false;
+            slot.busy = false;
             return c.json({
               success: true,
               otpToken: 'camoufox_worker_' + nonce,
@@ -447,26 +799,29 @@ auth.post('/request-otp', async (c) => {
           }
 
           if (state.status === 'error') {
-            terminateActiveWorker();
+            terminateActiveWorker(slotKey);
             return c.json({ error: state.message || 'Gagal melakukan login' }, 400);
           }
         } catch {}
       }
-      if (!activeWorker) {
+      if (!slot.worker) {
         break;
       }
     }
 
-    terminateActiveWorker();
+    terminateActiveWorker(slotKey);
     const detail = lastExitCode !== null && lastExitCode !== 0 ? ` (worker keluar dengan kode ${lastExitCode})` : '';
     return c.json({ error: `Batas waktu proses login terlampaui${detail}` }, 504);
   } catch (err: any) {
-    terminateActiveWorker();
+    terminateActiveWorker(slotKey);
     return c.json({ error: 'Gagal menjalankan worker login: ' + (err.message || 'Error') }, 500);
   }
 });
 
 auth.post('/verify-otp', async (c) => {
+  const { user, slotKey } = await resolveRequestContext(c);
+  const slot = getWorkerSlot(slotKey);
+
   const now = Date.now();
   if (now - verifyWindowStart > 60_000) {
     verifyWindowStart = now;
@@ -483,23 +838,27 @@ auth.post('/verify-otp', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const { phone, otp, otpToken } = body || {};
+  const { phone, otp, otpToken, label, setActive } = body || {};
   if (!phone || !otp) return c.json({ error: 'Missing parameters' }, 400);
 
   const cleanPhone = String(phone).replace(/\D/g, '');
   const cleanOtp = String(otp).replace(/\D/g, '');
+  const cleanLabel = typeof label === 'string' && label.trim() ? label.trim() : undefined;
   if (!cleanPhone || !cleanOtp || cleanOtp.length < 4 || cleanOtp.length > 6) {
     return c.json({ error: 'Invalid phone or OTP format' }, 400);
   }
 
   if (otpToken && !String(otpToken).startsWith('camoufox_')) {
     try {
-      const session = await client.verifyOTP(cleanPhone, cleanOtp, String(otpToken), pendingDeviceId || undefined);
+      const session = await client.verifyOTP(cleanPhone, cleanOtp, String(otpToken), slot.pendingDeviceId || undefined);
       if (session) {
         verifyFailCount = 0;
-        pendingDeviceId = null;
-        await manager.saveSession(session);
-        return c.json({ success: true, session: sanitizeSession(session) });
+        slot.pendingDeviceId = null;
+        const saved = await persistSessionForContext(user, session, {
+          label: cleanLabel,
+          setActive: setActive !== false,
+        });
+        return c.json({ success: true, session: sanitizeSession(saved) });
       }
     } catch (err: any) {
       verifyFailCount++;
@@ -507,14 +866,14 @@ auth.post('/verify-otp', async (c) => {
     }
   }
 
-  if (!activeWorker || !activeStateFile || !activeCommandFile) {
+  if (!slot.worker || !slot.stateFile || !slot.commandFile) {
     verifyFailCount++;
     return c.json({ error: 'Sesi permintaan OTP tidak ditemukan atau sudah kedaluwarsa. Silakan minta ulang OTP.' }, 400);
   }
 
-  const stateFile = activeStateFile;
-  const commandFile = activeCommandFile;
-  workerBusy = true;
+  const stateFile = slot.stateFile;
+  const commandFile = slot.commandFile;
+  slot.busy = true;
 
   try {
     const tmpCmd = `${commandFile}.tmp`;
@@ -542,14 +901,17 @@ auth.post('/verify-otp', async (c) => {
                   state.session.features = profile.features || state.session.features;
                 }
               } catch {}
-              await manager.saveSession(state.session);
-              const safeSession = sanitizeSession(state.session);
-              terminateActiveWorker();
+              const saved = await persistSessionForContext(user, state.session, {
+                label: cleanLabel,
+                setActive: setActive !== false,
+              });
+              const safeSession = sanitizeSession(saved);
+              terminateActiveWorker(slotKey);
               return c.json({ success: true, session: safeSession });
             }
 
-            const session = await manager.getSession();
-            terminateActiveWorker();
+            const session = await getScopedManager(user).getSession();
+            terminateActiveWorker(slotKey);
             if (session) {
               verifyFailCount = 0;
               return c.json({ success: true, session: sanitizeSession(session) });
@@ -561,21 +923,21 @@ auth.post('/verify-otp', async (c) => {
           if (state.status === 'error') {
             verifyFailCount++;
             const msg = state.message || 'Verifikasi OTP gagal';
-            terminateActiveWorker();
+            terminateActiveWorker(slotKey);
             return c.json({ error: msg }, 400);
           }
         } catch {}
       }
-      if (!activeWorker) {
+      if (!slot.worker) {
         break;
       }
     }
 
-    terminateActiveWorker();
+    terminateActiveWorker(slotKey);
     return c.json({ error: 'Batas waktu verifikasi OTP terlampaui' }, 504);
   } catch (err: any) {
     verifyFailCount++;
-    terminateActiveWorker();
+    terminateActiveWorker(slotKey);
     return c.json({ error: 'Gagal memverifikasi OTP: ' + (err.message || 'Error') }, 500);
   }
 });
