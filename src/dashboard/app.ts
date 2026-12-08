@@ -1,6 +1,8 @@
 import { KaiGoBiz } from '../widget/kaigobiz-widget';
 import jsQR from 'jsqr';
 
+type LoginMode = 'email' | 'phone';
+
 interface TransactionItem {
   id: string;
   amount: number;
@@ -24,6 +26,7 @@ interface AuthStatusResponse {
     outlet_name?: string;
     owner_name?: string;
     phone_number?: string;
+    email?: string;
     merchant_id?: string;
     outlet_address?: string;
     kyc_status?: string;
@@ -317,7 +320,6 @@ function initTabs() {
     });
   });
 
-  // Check initial hash, default to 'qris'
   const initialHash = window.location.hash.replace('#', '');
   if (['qris', 'transactions', 'session'].includes(initialHash)) {
     switchTab(initialHash);
@@ -355,12 +357,16 @@ async function checkStatus() {
         badgeText.textContent = 'GoBiz Aktif';
       }
       if (sessionStatStatus) sessionStatStatus.textContent = 'Aktif';
-      if (sessionStatOutlet) sessionStatOutlet.textContent = data.session.outlet_name || 'Merchant GoBiz';
+      if (sessionStatOutlet) {
+        sessionStatOutlet.textContent =
+          data.session.outlet_name || data.session.email || data.session.phone_number || 'Merchant GoBiz';
+      }
 
       if (sessionInfoContainer) {
         const outlet = data.session.outlet_name || 'Merchant GoBiz';
         const owner = data.session.owner_name || '-';
         const phone = data.session.phone_number || '-';
+        const email = data.session.email || '-';
         const merchantId = data.session.merchant_id || '-';
         const address = data.session.outlet_address || '-';
         const kyc = data.session.kyc_status ? `${data.session.kyc_status.toUpperCase()} (Terverifikasi)` : 'Terverifikasi';
@@ -384,6 +390,10 @@ async function checkStatus() {
               <span class="stat-value" style="font-family: var(--font-mono);">${escapeHtml(merchantId)}</span>
             </div>
             <div class="stat-item">
+              <span class="stat-label">Email Terdaftar</span>
+              <span class="stat-value">${escapeHtml(email)}</span>
+            </div>
+            <div class="stat-item">
               <span class="stat-label">Nomor Terdaftar</span>
               <span class="stat-value">${escapeHtml(phone)}</span>
             </div>
@@ -391,7 +401,7 @@ async function checkStatus() {
               <span class="stat-label">Status KYC</span>
               <span class="stat-value" style="color: #34d399;">${escapeHtml(kyc)}</span>
             </div>
-            <div class="stat-item">
+            <div class="stat-item full-width">
               <span class="stat-label">Layanan Pembayaran</span>
               <span class="stat-value">${escapeHtml(featureList)}</span>
             </div>
@@ -514,12 +524,12 @@ async function checkStatus() {
               </svg>
               <div class="template-banner-text">
                 <strong>Sesi GoBiz Kedaluwarsa</strong><br>
-                Token otentikasi sudah tidak valid dan tidak dapat diperbarui otomatis. Silakan login ulang menggunakan nomor GoBiz Anda di formulir di bawah ini.
+                Token otentikasi sudah tidak valid dan tidak dapat diperbarui otomatis. Silakan login ulang menggunakan email &amp; password atau nomor GoBiz Anda di formulir di bawah ini.
               </div>
             </div>
             <div class="empty-state" style="padding: 8px 12px;">
               <p style="color: var(--text-muted); font-size: 13px;">
-                Masukkan nomor handphone GoBiz Anda untuk menghubungkan ulang akun, atau coba pulihkan sesi dari profil browser terlebih dahulu.
+                Masukkan kredensial GoBiz Anda untuk menghubungkan ulang akun, atau coba pulihkan sesi dari profil browser terlebih dahulu.
               </p>
               <button type="button" class="btn outline small" id="btn-recover-session-token" style="margin-top: 8px;">
                 <span>Coba Pulihkan Tanpa OTP</span>
@@ -539,7 +549,7 @@ async function checkStatus() {
                 await checkStatus();
                 await fetchTransactions();
               } else {
-                showToast(d.error || 'Sesi tidak dapat dipulihkan otomatis, silakan login via OTP', 'error');
+                showToast(d.error || 'Sesi tidak dapat dipulihkan otomatis, silakan login ulang', 'error');
               }
             } catch {
               showToast('Gangguan jaringan saat memulihkan sesi', 'error');
@@ -551,7 +561,7 @@ async function checkStatus() {
           sessionInfoContainer.innerHTML = `
             <div class="empty-state" style="padding: 24px 12px;">
               <p style="color: var(--text-muted); font-size: 13px;">
-                Sesi merchant GoBiz belum terhubung. Masukkan nomor handphone di formulir sebelah untuk menghubungkan akun GoBiz Anda.
+                Sesi merchant GoBiz belum terhubung. Masuk menggunakan Email &amp; Password atau Nomor Handphone di formulir sebelah untuk menghubungkan akun GoBiz Anda.
               </p>
             </div>
           `;
@@ -757,7 +767,7 @@ function initTransactionListeners() {
     });
   }
 
-  const filterBtns = document.querySelectorAll<HTMLButtonElement>('.filter-btn');
+  const filterBtns = document.querySelectorAll<HTMLButtonElement>('.filter-btn[data-filter]');
   filterBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       filterBtns.forEach((b) => b.classList.remove('active'));
@@ -795,7 +805,6 @@ function initQrisStudio() {
   const previewTimerText = document.getElementById('preview-timer-text');
   const btnOpenCheckout = document.getElementById('btn-open-checkout') as HTMLAnchorElement;
 
-  // Unique Code Elements
   const uniqueCodeToggle = document.getElementById('unique-code-toggle') as HTMLInputElement;
   const uniqueCodeConfig = document.getElementById('unique-code-config') as HTMLDivElement;
   const uniqueCodeTypeSelect = document.getElementById('unique-code-type') as HTMLSelectElement;
@@ -808,7 +817,6 @@ function initQrisStudio() {
     }
   });
 
-  // Template Config Elements
   const templateBadge = document.getElementById('template-status-badge');
   const templateWarning = document.getElementById('template-warning-banner');
   const templateDetailsRow = document.getElementById('template-details-row');
@@ -859,9 +867,7 @@ function initQrisStudio() {
       if (templateStringInput && !templateStringInput.value) {
         templateStringInput.value = data.template || '';
       }
-    } catch {
-      // ignore network errors
-    }
+    } catch {}
   }
 
   btnToggleTemplate?.addEventListener('click', () => {
@@ -873,9 +879,6 @@ function initQrisStudio() {
     }
   });
 
-  /**
-   * Decodes QR code using HTML5 Canvas & jsQR directly in browser (reference: verssache/qris-dinamis)
-   */
   async function decodeImageWithCanvas(file: File): Promise<string | null> {
     return new Promise((resolve) => {
       const reader = new FileReader();
@@ -888,7 +891,6 @@ function initQrisStudio() {
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (!ctx) return resolve(null);
 
-          // Pass 1: Original size
           canvas.width = img.naturalWidth || img.width;
           canvas.height = img.naturalHeight || img.height;
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -904,7 +906,6 @@ function initQrisStudio() {
             }
           } catch {}
 
-          // Pass 2: Downscale if large (> 1200px)
           const maxDim = Math.max(canvas.width, canvas.height);
           if (maxDim > 1200) {
             const scale = 1000 / maxDim;
@@ -924,7 +925,6 @@ function initQrisStudio() {
             } catch {}
           }
 
-          // Pass 3: Center crop for phone screenshots
           const w = canvas.width;
           const h = canvas.height;
           if (h > 1.2 * w) {
@@ -960,7 +960,6 @@ function initQrisStudio() {
     }
 
     try {
-      // 1. Primary Engine: Client-Side HTML5 Canvas + jsQR (exact same approach as verssache/qris-dinamis)
       const clientQr = await decodeImageWithCanvas(file);
       if (clientQr && clientQr.length > 20) {
         if (templateStringInput) templateStringInput.value = clientQr;
@@ -976,7 +975,6 @@ function initQrisStudio() {
         return;
       }
 
-      // 2. Hardware-accelerated BarcodeDetector (Chrome/Android MLKit)
       if ('BarcodeDetector' in window) {
         try {
           const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code'] });
@@ -1003,7 +1001,6 @@ function initQrisStudio() {
         } catch {}
       }
 
-      // 3. Fallback: Server-Side Multi-Engine (ZXing-CPP, PyZBar, OpenCV, pdftoppm)
       const reader = new FileReader();
       reader.onload = async () => {
         const imageBase64 = reader.result as string;
@@ -1059,7 +1056,6 @@ function initQrisStudio() {
     }
   });
 
-  // Support Drag & Drop directly onto the textarea or collapsible container
   const dropTargets = [templateStringInput, templateCollapsible].filter(Boolean) as HTMLElement[];
   dropTargets.forEach((target) => {
     target.addEventListener('dragover', (e) => {
@@ -1080,7 +1076,6 @@ function initQrisStudio() {
     });
   });
 
-  // Support pasting screenshot/image from clipboard (Ctrl+V) anywhere on the page
   window.addEventListener('paste', (e: ClipboardEvent) => {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -1138,7 +1133,6 @@ function initQrisStudio() {
     return `INV-${timestamp}-${rand}`;
   }
 
-  // Set initial Order ID
   if (orderInput && !orderInput.value) {
     orderInput.value = generateRandomOrderId();
   }
@@ -1311,7 +1305,6 @@ function initQrisStudio() {
       btnOpenCheckout.style.display = 'inline-flex';
     }
 
-    // Persist to localStorage so page refresh will not lose the active QR
     localStorage.setItem(
       'kaigobiz_active_payment',
       JSON.stringify({
@@ -1344,21 +1337,14 @@ function initQrisStudio() {
         return;
       }
 
-      // Verify status with server
       const res = await apiFetch(`/api/v1/payment/status/${encodeURIComponent(saved.paymentId)}`);
       const data = await res.json();
 
-      if (data.status === 'PAID') {
+      if (data.status === 'PAID' || data.status === 'EXPIRED') {
         localStorage.removeItem('kaigobiz_active_payment');
         return;
       }
 
-      if (data.status === 'EXPIRED') {
-        localStorage.removeItem('kaigobiz_active_payment');
-        return;
-      }
-
-      // If still pending, restore preview and countdown!
       displayPaymentInPreview({
         paymentId: saved.paymentId,
         orderId: data.orderId || saved.orderId,
@@ -1498,22 +1484,69 @@ function initQrisStudio() {
     });
   });
 
-  // Restore any pending payment upon load/refresh so QR and countdown do not disappear
   restoreActivePaymentFromStorage();
 }
 
 /* ==========================================================================
-   TAB 3: GoBiz Session & OTP Authentication
+   TAB 3: GoBiz Session (Email+Password & OTP Authentication)
    ========================================================================== */
 function initSessionTab() {
   const otpMessage = document.getElementById('otp-message');
   const otpRequestForm = document.getElementById('otp-request-form') as HTMLFormElement;
   const otpVerifyForm = document.getElementById('otp-verify-form') as HTMLFormElement;
+  const emailModeBtn = document.getElementById('login-mode-email-btn') as HTMLButtonElement | null;
+  const phoneModeBtn = document.getElementById('login-mode-phone-btn') as HTMLButtonElement | null;
+  const emailFields = document.getElementById('email-login-fields') as HTMLElement | null;
+  const phoneFields = document.getElementById('phone-login-fields') as HTMLElement | null;
+  const emailInput = document.getElementById('email-input') as HTMLInputElement | null;
+  const passwordInput = document.getElementById('password-input') as HTMLInputElement | null;
   const phoneInput = document.getElementById('phone-input') as HTMLInputElement;
   const otpInput = document.getElementById('otp-input') as HTMLInputElement;
   const btnRequestOtp = document.getElementById('btn-request-otp') as HTMLButtonElement;
+  const btnRequestOtpLabel = document.getElementById('btn-request-otp-label') as HTMLElement | null;
   const btnVerifyOtp = document.getElementById('btn-verify-otp') as HTMLButtonElement;
   const btnCancelOtp = document.getElementById('btn-cancel-otp');
+
+  let currentMode: LoginMode = 'email';
+
+  function setSubmitIdleText() {
+    if (btnRequestOtpLabel) {
+      btnRequestOtpLabel.textContent = currentMode === 'email' ? 'Masuk dengan Email' : 'Minta Kode OTP';
+    } else if (btnRequestOtp) {
+      btnRequestOtp.innerHTML = `<span>${currentMode === 'email' ? 'Masuk dengan Email' : 'Minta Kode OTP'}</span>`;
+    }
+  }
+
+  function setSubmitLoadingText() {
+    const loadingLabel = currentMode === 'email' ? 'Sedang Masuk...' : 'Memproses pengiriman OTP...';
+    if (btnRequestOtpLabel) {
+      btnRequestOtpLabel.innerHTML = `<span class="loading-spinner-inline" aria-hidden="true"></span> ${loadingLabel}`;
+    } else if (btnRequestOtp) {
+      btnRequestOtp.innerHTML = `<span class="loading-spinner-inline" aria-hidden="true"></span> ${loadingLabel}`;
+    }
+  }
+
+  function setLoginMode(mode: LoginMode) {
+    currentMode = mode;
+    const isEmail = mode === 'email';
+
+    emailModeBtn?.classList.toggle('active', isEmail);
+    phoneModeBtn?.classList.toggle('active', !isEmail);
+
+    if (emailFields) emailFields.style.display = isEmail ? 'block' : 'none';
+    if (phoneFields) phoneFields.style.display = isEmail ? 'none' : 'block';
+
+    if (emailInput) emailInput.required = isEmail;
+    if (passwordInput) passwordInput.required = isEmail;
+    if (phoneInput) phoneInput.required = !isEmail;
+
+    if (otpVerifyForm) otpVerifyForm.style.display = 'none';
+    setSubmitIdleText();
+    hideOtpMessage();
+  }
+
+  emailModeBtn?.addEventListener('click', () => setLoginMode('email'));
+  phoneModeBtn?.addEventListener('click', () => setLoginMode('phone'));
 
   function showOtpMessage(text: string, type: 'info' | 'error' | 'success') {
     if (otpMessage) {
@@ -1533,35 +1566,53 @@ function initSessionTab() {
     e.preventDefault();
     hideOtpMessage();
 
-    const phone = phoneInput?.value.trim();
-    if (!phone) {
-      showOtpMessage('Nomor handphone wajib diisi', 'error');
-      return;
+    const bodyPayload: Record<string, unknown> = { force: true };
+
+    if (currentMode === 'email') {
+      const email = emailInput?.value.trim() || '';
+      const password = passwordInput?.value || '';
+      if (!email || !password) {
+        showOtpMessage('Email dan password wajib diisi', 'error');
+        return;
+      }
+      bodyPayload.email = email;
+      bodyPayload.password = password;
+    } else {
+      const phone = phoneInput?.value.trim() || '';
+      if (!phone) {
+        showOtpMessage('Nomor handphone wajib diisi', 'error');
+        return;
+      }
+      bodyPayload.phone = phone;
+      currentPhone = phone;
     }
 
     if (btnRequestOtp) {
       btnRequestOtp.disabled = true;
-      btnRequestOtp.innerHTML = '<span class="loading-spinner-inline" aria-hidden="true"></span> Memproses pengiriman OTP...';
+      setSubmitLoadingText();
     }
 
     try {
       const res = await apiFetch('/api/v1/auth/request-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone }),
+        body: JSON.stringify(bodyPayload),
       });
 
       const data = await res.json();
 
-      if (res.ok && data.success && data.alreadyAuthenticated) {
-        showToast(data.message || 'Sesi GoBiz dipulihkan tanpa OTP', 'success');
-        showOtpMessage(data.message || 'Sesi GoBiz berhasil dipulihkan dari profil browser tanpa perlu OTP.', 'success');
+      if (res.ok && data.success && (data.session || data.authenticated || data.alreadyAuthenticated)) {
+        if (passwordInput) passwordInput.value = '';
         if (otpVerifyForm) otpVerifyForm.style.display = 'none';
         if (otpInput) otpInput.value = '';
+        const successMsg = data.message || 'Sesi GoBiz berhasil terhubung';
+        showToast(successMsg, 'success');
+        showOtpMessage(successMsg, 'success');
         await checkStatus();
         await fetchTransactions();
       } else if (res.ok && data.success && data.otpToken) {
         currentOtpToken = data.otpToken;
+        const phone = String(bodyPayload.phone || currentPhone);
         currentPhone = phone;
         const channelText = data.channel ? ` melalui ${data.channel}` : '';
         const lengthText = data.otpLength ? ` (${data.otpLength} digit)` : '';
@@ -1574,14 +1625,14 @@ function initSessionTab() {
         if (otpVerifyForm) otpVerifyForm.style.display = 'block';
         if (otpInput) otpInput.focus();
       } else {
-        showOtpMessage(data.error || 'Gagal mengirimkan kode OTP', 'error');
+        showOtpMessage(data.error || 'Gagal memproses login GoBiz', 'error');
       }
     } catch {
       showOtpMessage('Terjadi gangguan jaringan saat menghubungi server autentikasi', 'error');
     } finally {
       if (btnRequestOtp) {
         btnRequestOtp.disabled = false;
-        btnRequestOtp.innerHTML = '<span>Minta Kode OTP</span>';
+        setSubmitIdleText();
       }
     }
   });
@@ -1638,6 +1689,8 @@ function initSessionTab() {
     if (otpVerifyForm) otpVerifyForm.style.display = 'none';
     hideOtpMessage();
   });
+
+  setLoginMode('email');
 }
 
 /* ==========================================================================
