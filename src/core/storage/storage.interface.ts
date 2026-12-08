@@ -1,4 +1,7 @@
 export interface SessionData {
+  id?: string;
+  label?: string | null;
+  email?: string | null;
   phone_number?: string | null;
   merchant_id?: string | null;
   outlet_name?: string | null;
@@ -17,6 +20,26 @@ export interface SessionData {
   phone_model?: string | null;
   app_version?: string | null;
   token_ttl_seconds?: number | null;
+}
+
+export interface GatewayUser {
+  id: string;
+  username: string;
+  passwordHash: string;
+  apiKey: string;
+  activeSessionId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UserSessionEntry {
+  id: string;
+  userId: string;
+  label?: string | null;
+  isActive: boolean;
+  session: SessionData;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface TransactionData {
@@ -49,9 +72,33 @@ export interface PaymentOrder {
 }
 
 export interface StorageAdapter {
+  // Single/active session (backward-compatible)
   getSession(): Promise<SessionData | null>;
   saveSession(session: SessionData): Promise<boolean>;
   clearSession?(): Promise<boolean>;
+
+  // Multi-user & multi-session
+  createUser?(user: GatewayUser): Promise<boolean>;
+  getUserById?(id: string): Promise<GatewayUser | null>;
+  getUserByUsername?(username: string): Promise<GatewayUser | null>;
+  getUserByApiKey?(apiKey: string): Promise<GatewayUser | null>;
+  listUsers?(): Promise<GatewayUser[]>;
+  updateUser?(
+    id: string,
+    patch: Partial<Pick<GatewayUser, 'passwordHash' | 'apiKey' | 'activeSessionId' | 'updatedAt'>>
+  ): Promise<boolean>;
+
+  listUserSessions?(userId: string): Promise<UserSessionEntry[]>;
+  getUserSession?(userId: string, sessionId?: string): Promise<UserSessionEntry | null>;
+  saveUserSession?(
+    userId: string,
+    session: SessionData,
+    options?: { sessionId?: string; label?: string; setActive?: boolean }
+  ): Promise<UserSessionEntry | null>;
+  setActiveUserSession?(userId: string, sessionId: string): Promise<boolean>;
+  deleteUserSession?(userId: string, sessionId: string): Promise<boolean>;
+
+  // Transactions & Orders
   saveTransaction(tx: TransactionData): Promise<boolean>;
   saveTransactions?(txs: TransactionData[]): Promise<boolean>;
   getTransactions(): Promise<TransactionData[]>;
