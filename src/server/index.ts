@@ -10,6 +10,7 @@ import paymentRoutes from './routes/payment';
 import transactionRoutes from './routes/transactions';
 import { getStorage } from '../core/storage';
 import { getSessionManager } from '../core/session-manager';
+import { createUserScopedStorage } from '../core/user-auth';
 import { GoBizClient } from '../core/gobiz-client';
 import { ensureApiKeyInitialized, getActiveApiKey, maskApiKey } from '../core/api-key';
 import { startBackgroundReconciler } from './reconciler';
@@ -20,6 +21,7 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 const app = new Hono();
+const baseStorage = getStorage();
 
 function getAllowedOrigins(): string[] {
   return (process.env.ALLOWED_ORIGINS || '')
@@ -93,12 +95,39 @@ function extractApiKey(c: any): string {
   return '';
 }
 
+const PUBLIC_AUTH_PATHS = new Set([
+  '/api/v1/auth/user/register',
+  '/api/v1/auth/user/login',
+]);
+
 const requireApiKey = async (c: any, next: any) => {
+  if (PUBLIC_AUTH_PATHS.has(c.req.path)) {
+    return await next();
+  }
+
+  const provided = extractApiKey(c);
+
+  // 1. Cek API key milik user yang terdaftar di SQLite/storage
+  if (provided && baseStorage.getUserByApiKey) {
+    const matchedUser = await baseStorage.getUserByApiKey(provided);
+    if (matchedUser) {
+      const requestedSessionId =
+        c.req.header('x-session-id')?.trim() ||
+        c.req.query('sessionId')?.trim() ||
+        matchedUser.activeSessionId ||
+        undefined;
+      c.set('currentUser', matchedUser);
+      c.set('currentSessionId', requestedSessionId);
+      c.set('scopedStorage', createUserScopedStorage(baseStorage, matchedUser.id, requestedSessionId));
+      return await next();
+    }
+  }
+
+  // 2. Cek master/global API key bila tidak cocok dengan user key
   const configuredKey = getActiveApiKey();
   if (!configuredKey) {
     return await next();
   }
-  const provided = extractApiKey(c);
   if (!provided || !constantTimeMatch(provided, configuredKey)) {
     return c.json({ error: 'Unauthorized', code: 'API_KEY_REQUIRED' }, 401);
   }
@@ -113,6 +142,20 @@ app.use('/api/v1/payment/webhook-config', requireApiKey);
 app.use('/api/v1/payment/decode-qr', requireApiKey);
 app.use('/api/v1/payment/create', async (c, next) => {
   if (process.env.KAIGOBIZ_PUBLIC_CREATE === 'true') {
+    const provided = extractApiKey(c);
+    if (provided && baseStorage.getUserByApiKey) {
+      const matchedUser = await baseStorage.getUserByApiKey(provided);
+      if (matchedUser) {
+        const requestedSessionId =
+          c.req.header('x-session-id')?.trim() ||
+          c.req.query('sessionId')?.trim() ||
+          matchedUser.activeSessionId ||
+          undefined;
+        c.set('currentUser', matchedUser);
+        c.set('currentSessionId', requestedSessionId);
+        c.set('scopedStorage', createUserScopedStorage(baseStorage, matchedUser.id, requestedSessionId));
+      }
+    }
     return await next();
   }
   return await requireApiKey(c, next);
@@ -126,8 +169,7 @@ app.route('/api/v1/transactions', transactionRoutes);
 
 const checkoutHandler = async (c: any) => {
   const paymentId = c.req.param('paymentId');
-  const storage = getStorage();
-  const order = await storage.getPaymentOrder(paymentId);
+  const order = await baseStorage.getPaymentOrder(paymentId);
   if (!order) {
     return c.html(
       `
@@ -148,7 +190,7 @@ const checkoutHandler = async (c: any) => {
 
   let merchantName = 'Merchant GoBiz';
   try {
-    const session = await storage.getSession();
+    const session = await baseStorage.getSession();
     if (session?.outlet_name) {
       merchantName = session.outlet_name;
     }
@@ -166,8 +208,7 @@ const PORT = Number(process.env.PORT || 3636);
 
 if (process.env.NODE_ENV !== 'test') {
   (async () => {
-    const storage = getStorage();
-    const keyInit = await ensureApiKeyInitialized({ storage });
+    const keyInit = await ensureApiKeyInitialized({ storage: baseStorage });
     if (keyInit.source === 'generated') {
       console.log(
         `[KaiGoBiz Security] KAIGOBIZ_API_KEY otomatis dibuat dan disimpan ke .env (${maskApiKey(keyInit.key)}). Lihat file .env untuk menyalin kunci lengkap.`
@@ -178,9 +219,9 @@ if (process.env.NODE_ENV !== 'test') {
       console.warn('[KaiGoBiz Security] Proteksi API Key dinonaktifkan lewat KAIGOBIZ_DISABLE_AUTH=true.');
     }
 
-    const manager = getSessionManager(storage);
+    const manager = getSessionManager(baseStorage);
     const client = new GoBizClient();
-    startBackgroundReconciler(storage, manager, client, 7000);
+    startBackgroundReconciler(baseStorage, manager, client, 7000);
 
     serve({ fetch: app.fetch, port: PORT }, (info) => {
       console.log(`\nKaiGoBiz Payment Gateway Server running on http://localhost:${info.port}`);
