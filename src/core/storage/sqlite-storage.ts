@@ -1,8 +1,15 @@
 import fs from 'fs';
 import path from 'path';
-import { StorageAdapter, SessionData, TransactionData, PaymentOrder } from './storage.interface';
+import crypto from 'crypto';
+import {
+  StorageAdapter,
+  SessionData,
+  TransactionData,
+  PaymentOrder,
+  GatewayUser,
+  UserSessionEntry,
+} from './storage.interface';
 
-// Dynamic load of native node:sqlite so bundlers/Vite without node:sqlite built-in mappings don't fail
 const nodeSqlite: any = (() => {
   try {
     const req = typeof require !== 'undefined' ? require : (globalThis as any).require;
@@ -60,9 +67,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
       try {
         this.db.exec('PRAGMA journal_mode = WAL;');
         this.db.exec('PRAGMA synchronous = NORMAL;');
-      } catch {
-        // In-memory or environments where WAL is unsupported
-      }
+      } catch {}
     }
   }
 
@@ -73,6 +78,29 @@ export class SqliteStorageAdapter implements StorageAdapter {
         data TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        api_key TEXT NOT NULL UNIQUE,
+        active_session_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_users_api_key ON users(api_key);
+
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        label TEXT,
+        data TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id);
 
       CREATE TABLE IF NOT EXISTS app_config (
         key TEXT PRIMARY KEY,
@@ -152,7 +180,6 @@ export class SqliteStorageAdapter implements StorageAdapter {
     try {
       const nowIso = new Date().toISOString();
 
-      // Migrate session at most once so logout cannot resurrect stale .kaigobiz-session.json
       const sessionMigRow = this.db
         .prepare("SELECT value FROM app_config WHERE key = 'json_session_migrated'")
         .get() as { value: string } | undefined;
@@ -176,7 +203,6 @@ export class SqliteStorageAdapter implements StorageAdapter {
           .run(nowIso);
       }
 
-      // Migrate .kaigobiz-config.json once into SQLite app_config
       const configMigRow = this.db
         .prepare("SELECT value FROM app_config WHERE key = 'json_config_migrated'")
         .get() as { value: string } | undefined;
@@ -200,7 +226,6 @@ export class SqliteStorageAdapter implements StorageAdapter {
           .run(nowIso);
       }
 
-      // Migrate orders if empty
       const ordersFile = path.join(baseDir, '.kaigobiz-orders.json');
       if (fs.existsSync(ordersFile)) {
         const count = this.db.prepare('SELECT COUNT(*) as count FROM payment_orders').get() as { count: number };
@@ -211,15 +236,12 @@ export class SqliteStorageAdapter implements StorageAdapter {
             for (const o of orders) {
               try {
                 this.savePaymentOrderSync(o);
-              } catch {
-                // Ignore duplicates or constraint issues during migration
-              }
+              } catch {}
             }
           }
         }
       }
 
-      // Migrate transactions if empty
       const txFile = path.join(baseDir, '.kaigobiz-tx.json');
       if (fs.existsSync(txFile)) {
         const count = this.db.prepare('SELECT COUNT(*) as count FROM transactions').get() as { count: number };
@@ -230,17 +252,15 @@ export class SqliteStorageAdapter implements StorageAdapter {
             for (const t of txs) {
               try {
                 this.saveTransactionSync(t);
-              } catch {
-                // Ignore duplicates
-              }
+              } catch {}
             }
           }
         }
       }
-    } catch {
-      // Non-fatal if JSON migration has parsing error
-    }
+    } catch {}
   }
+
+  /* ======================== Legacy Single Session ======================== */
 
   async getSession(): Promise<SessionData | null> {
     try {
@@ -274,6 +294,271 @@ export class SqliteStorageAdapter implements StorageAdapter {
       return false;
     }
   }
+
+  /* ======================== Multi-User & Multi-Session ======================== */
+
+  private rowToUser(r: any): GatewayUser {
+    return {
+      id: r.id,
+      username: r.username,
+      passwordHash: r.password_hash,
+      apiKey: r.api_key,
+      activeSessionId: r.active_session_id || null,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  async createUser(user: GatewayUser): Promise<boolean> {
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO users (id, username, password_hash, api_key, active_session_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          user.id,
+          user.username.trim().toLowerCase(),
+          user.passwordHash,
+          user.apiKey,
+          user.activeSessionId ?? null,
+          user.createdAt,
+          user.updatedAt
+        );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getUserById(id: string): Promise<GatewayUser | null> {
+    try {
+      const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+      return row ? this.rowToUser(row) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getUserByUsername(username: string): Promise<GatewayUser | null> {
+    try {
+      const row = this.db.prepare('SELECT * FROM users WHERE username = ?').get(username.trim().toLowerCase());
+      return row ? this.rowToUser(row) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getUserByApiKey(apiKey: string): Promise<GatewayUser | null> {
+    try {
+      if (!apiKey || !apiKey.trim()) return null;
+      const row = this.db.prepare('SELECT * FROM users WHERE api_key = ?').get(apiKey.trim());
+      return row ? this.rowToUser(row) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async listUsers(): Promise<GatewayUser[]> {
+    try {
+      const rows = this.db.prepare('SELECT * FROM users ORDER BY created_at ASC').all();
+      return rows.map((r: any) => this.rowToUser(r));
+    } catch {
+      return [];
+    }
+  }
+
+  async updateUser(
+    id: string,
+    patch: Partial<Pick<GatewayUser, 'passwordHash' | 'apiKey' | 'activeSessionId' | 'updatedAt'>>
+  ): Promise<boolean> {
+    try {
+      const existing = await this.getUserById(id);
+      if (!existing) return false;
+      const nextPasswordHash = patch.passwordHash ?? existing.passwordHash;
+      const nextApiKey = patch.apiKey ?? existing.apiKey;
+      const nextActiveSessionId =
+        patch.activeSessionId !== undefined ? patch.activeSessionId : existing.activeSessionId ?? null;
+      const updatedAt = patch.updatedAt || new Date().toISOString();
+
+      const res = this.db
+        .prepare(
+          'UPDATE users SET password_hash = ?, api_key = ?, active_session_id = ?, updated_at = ? WHERE id = ?'
+        )
+        .run(nextPasswordHash, nextApiKey, nextActiveSessionId, updatedAt, id);
+      return Number(res?.changes || 0) >= 1;
+    } catch {
+      return false;
+    }
+  }
+
+  async listUserSessions(userId: string): Promise<UserSessionEntry[]> {
+    try {
+      const user = await this.getUserById(userId);
+      const activeId = user?.activeSessionId || null;
+      const rows = this.db
+        .prepare('SELECT * FROM user_sessions WHERE user_id = ? ORDER BY updated_at DESC')
+        .all(userId) as any[];
+
+      return rows.map((r) => {
+        const parsed: SessionData = JSON.parse(r.data);
+        return {
+          id: r.id,
+          userId: r.user_id,
+          label: r.label || parsed.outlet_name || parsed.email || parsed.phone_number || r.id,
+          isActive: r.id === activeId,
+          session: { ...parsed, id: r.id, label: r.label || parsed.label || null },
+          createdAt: r.created_at,
+          updatedAt: r.updated_at,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async getUserSession(userId: string, sessionId?: string): Promise<UserSessionEntry | null> {
+    try {
+      const user = await this.getUserById(userId);
+      const targetId = sessionId || user?.activeSessionId || null;
+      let row: any;
+      if (targetId) {
+        row = this.db
+          .prepare('SELECT * FROM user_sessions WHERE user_id = ? AND id = ?')
+          .get(userId, targetId);
+      }
+      if (!row && !sessionId) {
+        row = this.db
+          .prepare('SELECT * FROM user_sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT 1')
+          .get(userId);
+      }
+      if (!row) return null;
+
+      const parsed: SessionData = JSON.parse(row.data);
+      return {
+        id: row.id,
+        userId: row.user_id,
+        label: row.label || parsed.outlet_name || parsed.email || parsed.phone_number || row.id,
+        isActive: row.id === (user?.activeSessionId || row.id),
+        session: { ...parsed, id: row.id, label: row.label || parsed.label || null },
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async saveUserSession(
+    userId: string,
+    session: SessionData,
+    options?: { sessionId?: string; label?: string; setActive?: boolean }
+  ): Promise<UserSessionEntry | null> {
+    try {
+      const nowIso = session.updated_at || new Date().toISOString();
+      const existingList = await this.listUserSessions(userId);
+
+      // Reuse matching merchant_id / email / phone if sessionId not explicitly provided
+      const matchedExisting = !options?.sessionId
+        ? existingList.find(
+            (item) =>
+              (session.merchant_id && item.session.merchant_id === session.merchant_id) ||
+              (session.email && item.session.email === session.email) ||
+              (session.phone_number && item.session.phone_number === session.phone_number)
+          )
+        : undefined;
+
+      const id =
+        options?.sessionId ||
+        session.id ||
+        matchedExisting?.id ||
+        `ses_${crypto.randomBytes(8).toString('hex')}`;
+
+      const label =
+        options?.label ||
+        session.label ||
+        session.outlet_name ||
+        session.email ||
+        session.phone_number ||
+        matchedExisting?.label ||
+        id;
+
+      const storedSession: SessionData = {
+        ...session,
+        id,
+        label,
+        updated_at: nowIso,
+      };
+
+      const createdAt = matchedExisting?.createdAt || nowIso;
+
+      this.db
+        .prepare(
+          `INSERT INTO user_sessions (id, user_id, label, data, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             label = excluded.label,
+             data = excluded.data,
+             updated_at = excluded.updated_at`
+        )
+        .run(id, userId, label, JSON.stringify(storedSession), createdAt, nowIso);
+
+      const user = await this.getUserById(userId);
+      const shouldSetActive = options?.setActive !== false || !user?.activeSessionId;
+      if (user && shouldSetActive) {
+        await this.updateUser(userId, { activeSessionId: id, updatedAt: nowIso });
+      }
+
+      return {
+        id,
+        userId,
+        label,
+        isActive: shouldSetActive || user?.activeSessionId === id,
+        session: storedSession,
+        createdAt,
+        updatedAt: nowIso,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async setActiveUserSession(userId: string, sessionId: string): Promise<boolean> {
+    try {
+      const target = await this.getUserSession(userId, sessionId);
+      if (!target) return false;
+      return await this.updateUser(userId, {
+        activeSessionId: sessionId,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  async deleteUserSession(userId: string, sessionId: string): Promise<boolean> {
+    try {
+      const res = this.db
+        .prepare('DELETE FROM user_sessions WHERE user_id = ? AND id = ?')
+        .run(userId, sessionId);
+      if (Number(res?.changes || 0) === 0) return false;
+
+      const user = await this.getUserById(userId);
+      if (user && user.activeSessionId === sessionId) {
+        const remaining = await this.listUserSessions(userId);
+        const nextActiveId = remaining.length > 0 ? remaining[0].id : null;
+        await this.updateUser(userId, {
+          activeSessionId: nextActiveId,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /* ======================== Transactions & Orders ======================== */
 
   private saveTransactionSync(tx: TransactionData): boolean {
     const rawStr = tx.raw ? JSON.stringify(tx.raw) : null;
@@ -405,7 +690,6 @@ export class SqliteStorageAdapter implements StorageAdapter {
     try {
       return this.savePaymentOrderSync(order);
     } catch (err: any) {
-      // Bubble up unique constraint error so callers can retry candidate unique codes
       if (err.message && err.message.includes('UNIQUE constraint failed')) {
         throw err;
       }
@@ -449,9 +733,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
   async getActivePendingAmounts(): Promise<Set<number>> {
     try {
       const rows = this.db
-        .prepare(
-          "SELECT amount FROM payment_orders WHERE status = 'PENDING' AND expires_at > ?"
-        )
+        .prepare("SELECT amount FROM payment_orders WHERE status = 'PENDING' AND expires_at > ?")
         .all(new Date().toISOString()) as Array<{ amount: number }>;
       const set = new Set<number>();
       for (const r of rows) {
@@ -466,9 +748,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
   async getUsedTransactionIds(): Promise<Set<string>> {
     try {
       const rows = this.db
-        .prepare(
-          "SELECT transaction_id FROM payment_orders WHERE status = 'PAID' AND transaction_id IS NOT NULL"
-        )
+        .prepare("SELECT transaction_id FROM payment_orders WHERE status = 'PAID' AND transaction_id IS NOT NULL")
         .all() as Array<{ transaction_id: string }>;
       const set = new Set<string>();
       for (const r of rows) {
@@ -485,9 +765,7 @@ export class SqliteStorageAdapter implements StorageAdapter {
   async getPendingOrders(): Promise<PaymentOrder[]> {
     try {
       const rows = this.db
-        .prepare(
-          "SELECT * FROM payment_orders WHERE status = 'PENDING' ORDER BY created_at ASC"
-        )
+        .prepare("SELECT * FROM payment_orders WHERE status = 'PENDING' ORDER BY created_at ASC")
         .all();
       return rows.map((r: any) => this.rowToPaymentOrder(r));
     } catch {
@@ -534,7 +812,6 @@ export class SqliteStorageAdapter implements StorageAdapter {
     incrementRetries: boolean = false
   ): Promise<boolean> {
     try {
-      // Guard prevents async failure from overwriting an already succeeded callback
       const sql = incrementRetries
         ? "UPDATE payment_orders SET callback_status = ?, last_callback_attempt = ?, callback_retries = COALESCE(callback_retries, 0) + 1 WHERE payment_id = ? AND (callback_status IS NULL OR callback_status != 'SUCCESS')"
         : "UPDATE payment_orders SET callback_status = ?, last_callback_attempt = ? WHERE payment_id = ? AND (callback_status IS NULL OR callback_status != 'SUCCESS')";
