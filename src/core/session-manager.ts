@@ -4,8 +4,14 @@ import { runSilentCamoufoxRefresh, SilentRefreshResult } from './browser-refresh
 
 export type SilentRefreshFn = (session: SessionData) => Promise<SilentRefreshResult>;
 
+export interface SessionManagerScope {
+  userId?: string;
+  sessionId?: string;
+}
+
 export interface SessionManagerOptions {
   silentRefreshFn?: SilentRefreshFn | null;
+  scope?: SessionManagerScope;
 }
 
 export interface AuthHealthSnapshot {
@@ -31,7 +37,6 @@ interface PersistedGuardState {
   lastError: string | null;
 }
 
-const AUTH_GUARD_CONFIG_KEY = 'authGuardState';
 const BACKOFF_SCHEDULE_MS = [60_000, 180_000, 600_000, 1800_000, 3600_000];
 const SILENT_REFRESH_COOLDOWN_MS = 15 * 60_000;
 
@@ -45,6 +50,7 @@ function computeBackoffMs(consecutiveFailures: number): number {
 export class SessionManager {
   private client: GoBizClient;
   private silentRefreshFn: SilentRefreshFn | null;
+  private scope: SessionManagerScope;
   private inFlightRefresh: Promise<SessionData | null> | null = null;
   private guardLoaded = false;
   private guardLoadPromise: Promise<void> | null = null;
@@ -60,6 +66,7 @@ export class SessionManager {
 
   constructor(private storage: StorageAdapter, client?: GoBizClient, options?: SessionManagerOptions) {
     this.client = client || new GoBizClient();
+    this.scope = options?.scope || {};
     if (options && 'silentRefreshFn' in options) {
       this.silentRefreshFn = options.silentRefreshFn || null;
     } else if (process.env.NODE_ENV !== 'test' && process.env.KAIGOBIZ_DISABLE_BROWSER_REFRESH !== 'true') {
@@ -67,6 +74,46 @@ export class SessionManager {
     } else {
       this.silentRefreshFn = null;
     }
+  }
+
+  private getGuardConfigKey(): string {
+    if (this.scope.userId && this.scope.sessionId) {
+      return `authGuardState:${this.scope.userId}:${this.scope.sessionId}`;
+    }
+    if (this.scope.userId) {
+      return `authGuardState:${this.scope.userId}`;
+    }
+    return 'authGuardState';
+  }
+
+  private async readScopedSession(): Promise<SessionData | null> {
+    if (this.scope.userId && this.storage.getUserSession) {
+      const entry = await this.storage.getUserSession(this.scope.userId, this.scope.sessionId);
+      return entry?.session || null;
+    }
+    return await this.storage.getSession();
+  }
+
+  private async writeScopedSession(session: SessionData): Promise<boolean> {
+    if (this.scope.userId && this.storage.saveUserSession) {
+      const saved = await this.storage.saveUserSession(this.scope.userId, session, {
+        sessionId: this.scope.sessionId || session.id,
+      });
+      return Boolean(saved);
+    }
+    return await this.storage.saveSession(session);
+  }
+
+  private async removeScopedSession(): Promise<boolean> {
+    if (this.scope.userId && this.storage.getUserSession && this.storage.deleteUserSession) {
+      const target = await this.storage.getUserSession(this.scope.userId, this.scope.sessionId);
+      if (!target) return true;
+      return await this.storage.deleteUserSession(this.scope.userId, target.id);
+    }
+    if (this.storage.clearSession) {
+      return await this.storage.clearSession();
+    }
+    return true;
   }
 
   private async ensureGuardStateLoaded(): Promise<void> {
@@ -80,7 +127,7 @@ export class SessionManager {
       if (this.storage.getConfig) {
         try {
           const cfg = await this.storage.getConfig();
-          const raw = cfg?.[AUTH_GUARD_CONFIG_KEY];
+          const raw = cfg?.[this.getGuardConfigKey()];
           if (raw) {
             const parsed: Partial<PersistedGuardState> = typeof raw === 'string' ? JSON.parse(raw) : raw;
             if (parsed && typeof parsed === 'object') {
@@ -105,6 +152,7 @@ export class SessionManager {
 
   private async persistGuardState(): Promise<void> {
     if (!this.storage.setConfig) return;
+    const key = this.getGuardConfigKey();
     const hasState =
       this.permanentlyInvalid ||
       this.consecutiveFailures > 0 ||
@@ -117,7 +165,7 @@ export class SessionManager {
 
     try {
       if (!hasState) {
-        await this.storage.setConfig({ [AUTH_GUARD_CONFIG_KEY]: null });
+        await this.storage.setConfig({ [key]: null });
         return;
       }
       const snapshot: PersistedGuardState = {
@@ -130,7 +178,7 @@ export class SessionManager {
         lastSilentRefreshAt: this.lastSilentRefreshAt,
         lastError: this.lastError,
       };
-      await this.storage.setConfig({ [AUTH_GUARD_CONFIG_KEY]: JSON.stringify(snapshot) });
+      await this.storage.setConfig({ [key]: JSON.stringify(snapshot) });
     } catch {}
   }
 
@@ -148,7 +196,7 @@ export class SessionManager {
 
   async getSession(): Promise<SessionData | null> {
     await this.ensureGuardStateLoaded();
-    return await this.storage.getSession();
+    return await this.readScopedSession();
   }
 
   async saveSession(session: SessionData): Promise<boolean> {
@@ -156,7 +204,7 @@ export class SessionManager {
     this.resetFailureCounters();
     this.lastRefreshAt = 0;
     await this.persistGuardState();
-    return await this.storage.saveSession(session);
+    return await this.writeScopedSession(session);
   }
 
   async clearSession(): Promise<boolean> {
@@ -165,10 +213,7 @@ export class SessionManager {
     this.lastRefreshAt = 0;
     this.inFlightRefresh = null;
     await this.persistGuardState();
-    if (this.storage.clearSession) {
-      return await this.storage.clearSession();
-    }
-    return true;
+    return await this.removeScopedSession();
   }
 
   get needsRelogin(): boolean {
@@ -216,7 +261,7 @@ export class SessionManager {
 
   async getAuthHealth(): Promise<AuthHealthSnapshot> {
     await this.ensureGuardStateLoaded();
-    const session = await this.storage.getSession();
+    const session = await this.readScopedSession();
     const now = Date.now();
     const expiresMs = session?.expires_at ? new Date(session.expires_at).getTime() : NaN;
     const expiresInSeconds = Number.isFinite(expiresMs) ? Math.max(0, Math.floor((expiresMs - now) / 1000)) : null;
@@ -246,7 +291,7 @@ export class SessionManager {
 
   async refreshIfNeeded(forceRefresh = false): Promise<SessionData | null> {
     await this.ensureGuardStateLoaded();
-    const session = await this.storage.getSession();
+    const session = await this.readScopedSession();
     if (!session) return null;
 
     if (this.permanentlyInvalid) return null;
@@ -274,7 +319,7 @@ export class SessionManager {
         this.resetFailureCounters(true);
         this.lastRefreshAt = Date.now();
         await this.persistGuardState();
-        await this.storage.saveSession(refreshed);
+        await this.writeScopedSession(refreshed);
         return refreshed;
       } catch (err: any) {
         const errTime = Date.now();
@@ -292,13 +337,12 @@ export class SessionManager {
               this.resetFailureCounters(true);
               this.lastRefreshAt = Date.now();
               await this.persistGuardState();
-              await this.storage.saveSession(browserRes.session);
+              await this.writeScopedSession(browserRes.session);
               return browserRes.session;
             }
           }
 
           await this.persistGuardState();
-          console.warn(`[KaiGoBiz SessionManager] GoBiz rate limit / WAF guard active (${Math.ceil(waitMs / 1000)}s): ${this.lastError}`);
           return this.isHardExpired(session) ? null : session;
         }
 
@@ -309,8 +353,7 @@ export class SessionManager {
               this.resetFailureCounters(true);
               this.lastRefreshAt = Date.now();
               await this.persistGuardState();
-              await this.storage.saveSession(browserRes.session);
-              console.log('[KaiGoBiz SessionManager] Sesi dipulihkan via silent browser refresh tanpa OTP.');
+              await this.writeScopedSession(browserRes.session);
               return browserRes.session;
             }
             if (browserRes?.status === 'error') {
@@ -318,7 +361,6 @@ export class SessionManager {
               this.backoffUntil = errTime + computeBackoffMs(this.consecutiveFailures);
               this.lastError = browserRes.message || err.message || 'Silent browser refresh temporarily failed';
               await this.persistGuardState();
-              console.warn(`[KaiGoBiz SessionManager] Silent browser refresh tertunda, akan dicoba lagi nanti: ${this.lastError}`);
               return this.isHardExpired(session) ? null : session;
             }
           }
@@ -326,7 +368,6 @@ export class SessionManager {
           this.permanentlyInvalid = true;
           this.lastError = err.message || 'PERMANENT_AUTH_FAILURE';
           await this.persistGuardState();
-          console.warn(`[KaiGoBiz SessionManager] Token permanently invalid - re-login required. (${this.lastError})`);
           return null;
         }
 
@@ -335,7 +376,6 @@ export class SessionManager {
         this.backoffUntil = errTime + backoffMs;
         this.lastError = err?.message || 'Transient refresh error';
         await this.persistGuardState();
-        console.warn(`[KaiGoBiz SessionManager] Transient refresh error (backoff ${Math.ceil(backoffMs / 1000)}s): ${this.lastError}`);
         return this.isHardExpired(session) ? null : session;
       } finally {
         this.inFlightRefresh = null;
@@ -358,18 +398,24 @@ export class SessionManager {
   }
 }
 
-let defaultManager: SessionManager | null = null;
-let defaultManagerStorage: StorageAdapter | null = null;
+const scopedManagers = new Map<string, SessionManager>();
+let cachedStorageRef: StorageAdapter | null = null;
 
-export function getSessionManager(storage: StorageAdapter): SessionManager {
-  if (!defaultManager || defaultManagerStorage !== storage) {
-    defaultManager = new SessionManager(storage);
-    defaultManagerStorage = storage;
+export function getSessionManager(storage: StorageAdapter, scope?: SessionManagerScope): SessionManager {
+  if (cachedStorageRef !== storage) {
+    scopedManagers.clear();
+    cachedStorageRef = storage;
   }
-  return defaultManager;
+  const key = `${scope?.userId || 'global'}:${scope?.sessionId || 'active'}`;
+  let mgr = scopedManagers.get(key);
+  if (!mgr) {
+    mgr = new SessionManager(storage, undefined, { scope });
+    scopedManagers.set(key, mgr);
+  }
+  return mgr;
 }
 
 export function resetDefaultSessionManager(): void {
-  defaultManager = null;
-  defaultManagerStorage = null;
+  scopedManagers.clear();
+  cachedStorageRef = null;
 }
