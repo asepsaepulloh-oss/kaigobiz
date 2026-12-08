@@ -342,6 +342,7 @@ def main():
     parser.add_argument("--email", dest="email_flag", default="")
     parser.add_argument("--password", dest="password_flag", default="")
     parser.add_argument("--channel", default="whatsapp")
+    parser.add_argument("--profile-dir", dest="profile_dir", default="")
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--command-file", default=DEFAULT_COMMAND_FILE)
     parser.add_argument("--refresh-only", action="store_true")
@@ -368,7 +369,7 @@ def main():
             write_state(state_file, {"status": "error", "message": "Nomor handphone wajib diisi"})
             return
 
-    profile_dir = os.path.join(os.getcwd(), ".camoufox-profile")
+    profile_dir = args.profile_dir.strip() if args.profile_dir else os.path.join(os.getcwd(), ".camoufox-profile")
     os.makedirs(profile_dir, exist_ok=True)
 
     if not args.refresh_only and os.path.exists(command_file):
