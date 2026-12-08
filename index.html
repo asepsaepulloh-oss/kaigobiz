@@ -435,31 +435,66 @@
           </div>
         </div>
 
-        <!-- Login / Request OTP Card -->
+        <!-- Login / Request OTP or Email+Password Card -->
         <div class="card">
           <div class="section-title">
             <h2>Masuk ke Akun GoBiz</h2>
-            <p class="section-sub">Hubungkan akun merchant GoFood/GoPay via nomor ponsel.</p>
+            <p class="section-sub">Hubungkan akun merchant GoFood/GoPay via email &amp; password atau nomor ponsel.</p>
+          </div>
+
+          <div class="filter-group" role="group" aria-label="Metode Masuk GoBiz" style="margin-bottom: 14px;">
+            <button type="button" class="filter-btn active" id="login-mode-email-btn" data-login-mode="email">Email &amp; Password</button>
+            <button type="button" class="filter-btn" id="login-mode-phone-btn" data-login-mode="phone">Nomor HP (OTP)</button>
           </div>
 
           <div id="otp-message" class="message-banner" style="display:none;"></div>
 
           <form id="otp-request-form" class="studio-form">
-            <div class="field-block">
-              <label for="phone-input">Nomor Handphone Terdaftar</label>
-              <div class="input-wrapper">
-                <span class="field-icon" aria-hidden="true">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <rect width="14" height="20" x="5" y="2" rx="2" ry="2"/>
-                    <path d="M12 18h.01"/>
-                  </svg>
-                </span>
-                <input type="text" id="phone-input" placeholder="08123456789 atau 628123456789" required autocomplete="tel" />
+            <div id="email-login-fields">
+              <div class="field-block">
+                <label for="email-input">Email Terdaftar</label>
+                <div class="input-wrapper">
+                  <span class="field-icon" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect width="20" height="16" x="2" y="4" rx="2"/>
+                      <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>
+                    </svg>
+                  </span>
+                  <input type="email" id="email-input" placeholder="nama@email.com" autocomplete="email" />
+                </div>
+              </div>
+
+              <div class="field-block">
+                <label for="password-input">Password</label>
+                <div class="input-wrapper">
+                  <span class="field-icon" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect width="18" height="11" x="3" y="11" rx="2" ry="2"/>
+                      <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                    </svg>
+                  </span>
+                  <input type="password" id="password-input" placeholder="Masukkan password akun GoBiz" autocomplete="current-password" />
+                </div>
+              </div>
+            </div>
+
+            <div id="phone-login-fields" style="display:none;">
+              <div class="field-block">
+                <label for="phone-input">Nomor Handphone Terdaftar</label>
+                <div class="input-wrapper">
+                  <span class="field-icon" aria-hidden="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect width="14" height="20" x="5" y="2" rx="2" ry="2"/>
+                      <path d="M12 18h.01"/>
+                    </svg>
+                  </span>
+                  <input type="text" id="phone-input" placeholder="08123456789 atau 628123456789" autocomplete="tel" />
+                </div>
               </div>
             </div>
 
             <button type="submit" id="btn-request-otp" class="btn primary full-width">
-              <span>Minta Kode OTP</span>
+              <span id="btn-request-otp-label">Masuk dengan Email</span>
             </button>
           </form>
 
