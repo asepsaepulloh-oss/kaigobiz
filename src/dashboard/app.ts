@@ -408,6 +408,9 @@ async function renderGatewayAccountAndSessions() {
   const isLoggedInUser = Boolean(meData?.authenticatedUser && meData?.user);
   const currentApiKey = getStoredApiKey();
 
+  const fieldStyle =
+    'width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid rgba(148,163,184,0.18);background:rgba(10,16,30,0.72);color:#e2e8f0;font-size:13px;outline:none;transition:border-color .15s ease,box-shadow .15s ease;';
+
   const sessionsListHtml =
     sessionsData.sessions && sessionsData.sessions.length > 0
       ? sessionsData.sessions
@@ -426,26 +429,28 @@ async function renderGatewayAccountAndSessions() {
               .join(' • ');
 
             return `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:8px;border:1px solid ${
-                item.isActive ? 'rgba(56, 189, 248, 0.5)' : 'rgba(148, 163, 184, 0.16)'
-              };background:${item.isActive ? 'rgba(56, 189, 248, 0.08)' : 'rgba(15, 23, 42, 0.45)'};">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-radius:10px;border:1px solid ${
+                item.isActive ? 'rgba(56,189,248,0.45)' : 'rgba(148,163,184,0.14)'
+              };background:${item.isActive ? 'rgba(56,189,248,0.07)' : 'rgba(10,16,30,0.52)'};">
                 <div style="min-width:0;">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong style="font-size:13px;color:var(--text-main);">${escapeHtml(title)}</strong>
+                    <span style="font-size:13px;font-weight:600;color:#f1f5f9;">${escapeHtml(title)}</span>
                     ${
                       item.isActive
-                        ? '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;font-weight:600;">Sesi Aktif</span>'
+                        ? '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.35);color:#34d399;font-weight:600;">Aktif</span>'
                         : ''
                     }
                   </div>
-                  <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escapeHtml(sub || item.id)}</div>
+                  <div style="font-size:11px;color:#94a3b8;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(
+                    sub || item.id
+                  )}</div>
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                   ${
                     !item.isActive
                       ? `<button type="button" class="btn outline small btn-switch-gobiz-session" data-session-id="${escapeHtml(
                           item.id
-                        )}">Pakai Sesi</button>`
+                        )}">Pakai</button>`
                       : ''
                   }
                   ${
@@ -460,22 +465,28 @@ async function renderGatewayAccountAndSessions() {
             `;
           })
           .join('')
-      : `<p style="font-size:12px;color:var(--text-muted);margin:0;">Belum ada sesi GoBiz tersimpan pada akun ini. Login di form GoBiz di bawah untuk menambahkan sesi.</p>`;
+      : `
+        <div style="padding:18px 14px;border-radius:10px;border:1px dashed rgba(148,163,184,0.18);background:rgba(10,16,30,0.35);text-align:center;">
+          <div style="font-size:12.5px;color:#94a3b8;line-height:1.55;">
+            Belum ada sesi GoBiz tersimpan. Login di form <strong>Masuk ke Akun GoBiz</strong> di bawah untuk menambahkan sesi.
+          </div>
+        </div>
+      `;
 
   host.innerHTML = `
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;">
-      <!-- Card 1: Akun User & API Key -->
-      <div class="card" style="padding:18px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:18px;">
+      <!-- Card 1: Akun Gateway & API Key -->
+      <div class="card" style="padding:22px;border-radius:14px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:14px;">
           <div>
-            <h3 style="margin:0;font-size:15px;">Akun Gateway &amp; API Key</h3>
-            <p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">
+            <h3 style="margin:0;font-size:16px;font-weight:700;color:#f8fafc;letter-spacing:-0.01em;">Akun Gateway &amp; API Key</h3>
+            <p style="margin:4px 0 0;font-size:12.5px;color:#94a3b8;line-height:1.45;">
               Buat user &amp; password untuk mendapatkan API Key dan ruang sesi terpisah.
             </p>
           </div>
           ${
             isLoggedInUser
-              ? `<span style="font-size:11px;padding:3px 9px;border-radius:999px;background:rgba(56,189,248,0.15);color:#38bdf8;font-weight:600;">@${escapeHtml(
+              ? `<span style="font-size:11.5px;padding:4px 10px;border-radius:999px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.32);color:#38bdf8;font-weight:600;white-space:nowrap;">@${escapeHtml(
                   meData.user.username
                 )}</span>`
               : ''
@@ -485,54 +496,77 @@ async function renderGatewayAccountAndSessions() {
         ${
           isLoggedInUser
             ? `
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.16);">
-              <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">API Key Pribadi Anda</div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div style="padding:12px 14px;border-radius:10px;background:rgba(10,16,30,0.72);border:1px solid rgba(148,163,184,0.16);">
+              <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#94a3b8;margin-bottom:6px;">API Key Pribadi</div>
               <div style="display:flex;align-items:center;gap:8px;">
-                <code id="user-own-api-key" style="font-size:12px;color:#38bdf8;word-break:break-all;flex:1;">${escapeHtml(
+                <code id="user-own-api-key" style="font-size:12px;color:#38bdf8;word-break:break-all;flex:1;font-family:var(--font-mono);">${escapeHtml(
                   meData.user.apiKey || currentApiKey
                 )}</code>
                 <button type="button" class="btn outline small" id="btn-copy-user-apikey">Salin</button>
               </div>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn outline small" id="btn-rotate-user-apikey">Buat Ulang API Key</button>
-              <button type="button" class="btn danger-outline small" id="btn-logout-gateway-user">Keluar Akun User</button>
+              <button type="button" class="btn outline small" id="btn-rotate-user-apikey">Buat Ulang Key</button>
+              <button type="button" class="btn danger-outline small" id="btn-logout-gateway-user">Keluar User</button>
             </div>
           </div>
         `
             : `
-          <div style="display:flex;gap:6px;margin-bottom:10px;">
-            <button type="button" class="btn outline small active" id="tab-user-register-mode">Daftar User Baru</button>
-            <button type="button" class="btn outline small" id="tab-user-login-mode">Login User</button>
+          <div style="display:inline-flex;padding:3px;border-radius:10px;background:rgba(10,16,30,0.75);border:1px solid rgba(148,163,184,0.16);margin-bottom:14px;gap:4px;">
+            <button type="button" id="tab-user-register-mode" style="padding:6px 12px;border-radius:7px;border:none;font-size:12px;font-weight:600;cursor:pointer;background:rgba(56,189,248,0.18);color:#38bdf8;transition:all .15s ease;">Daftar User Baru</button>
+            <button type="button" id="tab-user-login-mode" style="padding:6px 12px;border-radius:7px;border:none;font-size:12px;font-weight:600;cursor:pointer;background:transparent;color:#94a3b8;transition:all .15s ease;">Login User</button>
           </div>
-          <form id="gateway-user-auth-form" style="display:flex;flex-direction:column;gap:10px;">
-            <input type="text" id="gateway-username-input" class="input" placeholder="Username (min. 3 karakter)" required minlength="3" autocomplete="username" />
-            <input type="password" id="gateway-password-input" class="input" placeholder="Password (min. 6 karakter)" required minlength="6" autocomplete="current-password" />
-            <button type="submit" class="btn primary small" id="btn-submit-gateway-user">Daftar &amp; Dapatkan API Key</button>
+
+          <form id="gateway-user-auth-form" style="display:flex;flex-direction:column;gap:12px;">
+            <div>
+              <label for="gateway-username-input" style="display:block;font-size:12px;font-weight:500;color:#cbd5e1;margin-bottom:6px;">Username</label>
+              <input type="text" id="gateway-username-input" style="${fieldStyle}" placeholder="minimal 3 karakter" required minlength="3" autocomplete="username" />
+            </div>
+            <div>
+              <label for="gateway-password-input" style="display:block;font-size:12px;font-weight:500;color:#cbd5e1;margin-bottom:6px;">Password</label>
+              <input type="password" id="gateway-password-input" style="${fieldStyle}" placeholder="minimal 6 karakter" required minlength="6" autocomplete="current-password" />
+            </div>
+            <button type="submit" class="btn primary" id="btn-submit-gateway-user" style="width:100%;justify-content:center;margin-top:2px;">
+              Daftar &amp; Dapatkan API Key
+            </button>
           </form>
         `
         }
       </div>
 
       <!-- Card 2: Multi-Session GoBiz -->
-      <div class="card" style="padding:18px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+      <div class="card" style="padding:22px;border-radius:14px;display:flex;flex-direction:column;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:14px;">
           <div>
-            <h3 style="margin:0;font-size:15px;">Multi-Session GoBiz (${sessionsData.sessions?.length || 0})</h3>
-            <p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">
-              Kelola beberapa akun/outlet GoBiz dan pilih sesi aktif untuk QRIS &amp; mutasi.
+            <h3 style="margin:0;font-size:16px;font-weight:700;color:#f8fafc;letter-spacing:-0.01em;">Multi-Session GoBiz</h3>
+            <p style="margin:4px 0 0;font-size:12.5px;color:#94a3b8;line-height:1.45;">
+              Kelola beberapa akun atau outlet GoBiz dan pilih sesi aktif untuk QRIS &amp; mutasi.
             </p>
           </div>
+          <span style="font-size:11.5px;padding:4px 10px;border-radius:999px;background:rgba(148,163,184,0.12);border:1px solid rgba(148,163,184,0.2);color:#cbd5e1;font-weight:600;white-space:nowrap;">
+            ${sessionsData.sessions?.length || 0} Sesi
+          </span>
         </div>
-        <div style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;">
+
+        <div style="display:flex;flex-direction:column;gap:8px;max-height:230px;overflow-y:auto;flex:1;">
           ${sessionsListHtml}
         </div>
       </div>
     </div>
   `;
 
-  // Bind events for logged-in user
+  host.querySelectorAll<HTMLInputElement>('input').forEach((inp) => {
+    inp.addEventListener('focus', () => {
+      inp.style.borderColor = 'rgba(56,189,248,0.65)';
+      inp.style.boxShadow = '0 0 0 3px rgba(56,189,248,0.14)';
+    });
+    inp.addEventListener('blur', () => {
+      inp.style.borderColor = 'rgba(148,163,184,0.18)';
+      inp.style.boxShadow = 'none';
+    });
+  });
+
   document.getElementById('btn-copy-user-apikey')?.addEventListener('click', async () => {
     const keyVal = meData?.user?.apiKey || currentApiKey;
     if (!keyVal) return;
@@ -563,24 +597,34 @@ async function renderGatewayAccountAndSessions() {
     await refreshAllDashboardData();
   });
 
-  // Bind register / login toggle & submit
   let userAuthMode: 'register' | 'login' = 'register';
-  const regTab = document.getElementById('tab-user-register-mode');
-  const loginTab = document.getElementById('tab-user-login-mode');
+  const regTab = document.getElementById('tab-user-register-mode') as HTMLButtonElement | null;
+  const loginTab = document.getElementById('tab-user-login-mode') as HTMLButtonElement | null;
   const submitUserBtn = document.getElementById('btn-submit-gateway-user') as HTMLButtonElement | null;
+
+  const syncUserModeTabs = () => {
+    const isReg = userAuthMode === 'register';
+    if (regTab) {
+      regTab.style.background = isReg ? 'rgba(56,189,248,0.18)' : 'transparent';
+      regTab.style.color = isReg ? '#38bdf8' : '#94a3b8';
+    }
+    if (loginTab) {
+      loginTab.style.background = !isReg ? 'rgba(56,189,248,0.18)' : 'transparent';
+      loginTab.style.color = !isReg ? '#38bdf8' : '#94a3b8';
+    }
+    if (submitUserBtn) {
+      submitUserBtn.textContent = isReg ? 'Daftar & Dapatkan API Key' : 'Masuk Akun User';
+    }
+  };
 
   regTab?.addEventListener('click', () => {
     userAuthMode = 'register';
-    regTab.classList.add('active');
-    loginTab?.classList.remove('active');
-    if (submitUserBtn) submitUserBtn.textContent = 'Daftar & Dapatkan API Key';
+    syncUserModeTabs();
   });
 
   loginTab?.addEventListener('click', () => {
     userAuthMode = 'login';
-    loginTab.classList.add('active');
-    regTab?.classList.remove('active');
-    if (submitUserBtn) submitUserBtn.textContent = 'Masuk Akun User';
+    syncUserModeTabs();
   });
 
   const userForm = document.getElementById('gateway-user-auth-form') as HTMLFormElement | null;
@@ -616,7 +660,6 @@ async function renderGatewayAccountAndSessions() {
     }
   });
 
-  // Bind multi-session switch & delete
   host.querySelectorAll<HTMLButtonElement>('.btn-switch-gobiz-session').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const targetId = btn.getAttribute('data-session-id');
