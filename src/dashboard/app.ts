@@ -14,6 +14,12 @@ interface TransactionItem {
 interface AuthStatusResponse {
   connected: boolean;
   needs_relogin?: boolean;
+  user?: {
+    id: string;
+    username: string;
+    activeSessionId?: string | null;
+  } | null;
+  sessionCount?: number;
   health?: {
     needs_relogin?: boolean;
     rate_limited_until?: number | null;
@@ -23,6 +29,8 @@ interface AuthStatusResponse {
     expires_in_seconds?: number | null;
   };
   session?: {
+    id?: string;
+    label?: string;
     outlet_name?: string;
     owner_name?: string;
     phone_number?: string;
@@ -33,6 +41,25 @@ interface AuthStatusResponse {
     features?: Array<{ product_name: string; product_type: string; status: string }>;
     expires_at?: string;
     updated_at?: string;
+  };
+}
+
+interface MultiSessionItem {
+  id: string;
+  label?: string;
+  isActive: boolean;
+  connected?: boolean;
+  needs_relogin?: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+  session?: {
+    id?: string;
+    outlet_name?: string;
+    owner_name?: string;
+    phone_number?: string;
+    email?: string;
+    merchant_id?: string;
+    expires_at?: string;
   };
 }
 
@@ -47,6 +74,26 @@ let currentQrisPayload = '';
 let currentQrisDataUrl = '';
 let activeCountdownInterval: any = null;
 let activePollInterval: any = null;
+
+function getStoredApiKey(): string {
+  return (
+    sessionStorage.getItem('kaigobiz_api_key')?.trim() ||
+    localStorage.getItem('kaigobiz_api_key')?.trim() ||
+    ''
+  );
+}
+
+function setStoredApiKey(key: string) {
+  const trimmed = key.trim();
+  if (!trimmed) {
+    sessionStorage.removeItem('kaigobiz_api_key');
+    localStorage.removeItem('kaigobiz_api_key');
+  } else {
+    sessionStorage.setItem('kaigobiz_api_key', trimmed);
+    localStorage.setItem('kaigobiz_api_key', trimmed);
+  }
+  syncApiKeyButtonState();
+}
 
 function escapeHtml(str: string): string {
   if (!str) return '';
@@ -63,7 +110,7 @@ let apiKeyModalInFlight: Promise<string | null> | null = null;
 function syncApiKeyButtonState() {
   const btn = document.getElementById('api-key-config-btn');
   const label = document.getElementById('api-key-btn-label');
-  const hasKey = Boolean(sessionStorage.getItem('kaigobiz_api_key')?.trim());
+  const hasKey = Boolean(getStoredApiKey());
   if (btn) {
     btn.classList.toggle('configured', hasKey);
   }
@@ -110,9 +157,9 @@ async function openApiKeyModal(options?: {
 
   if (subtitle) {
     subtitle.textContent =
-      options?.reason || 'Masukkan KAIGOBIZ_API_KEY untuk mengakses endpoint admin dan mutasi.';
+      options?.reason || 'Masukkan API Key user (kgb_...) atau KAIGOBIZ_API_KEY server.';
   }
-  input.value = sessionStorage.getItem('kaigobiz_api_key') || '';
+  input.value = getStoredApiKey();
   input.type = 'password';
   if (toggleVisBtn) toggleVisBtn.textContent = 'Lihat';
   if (clearBtn) clearBtn.style.display = input.value ? 'inline-flex' : 'none';
@@ -164,20 +211,18 @@ async function openApiKeyModal(options?: {
     };
 
     const onClear = async () => {
-      sessionStorage.removeItem('kaigobiz_api_key');
-      syncApiKeyButtonState();
+      setStoredApiKey('');
       input.value = '';
       if (clearBtn) clearBtn.style.display = 'none';
       setInlineStatus('API key dihapus dari sesi browser ini.', 'info');
-      await checkStatus();
-      await fetchTransactions();
+      await refreshAllDashboardData();
     };
 
     const onSubmit = async (e: Event) => {
       e.preventDefault();
       const trimmed = input.value.trim();
       if (!trimmed) {
-        setInlineStatus('Masukkan KAIGOBIZ_API_KEY terlebih dahulu, atau klik Hapus Kunci.', 'error');
+        setInlineStatus('Masukkan API key terlebih dahulu, atau klik Hapus Kunci.', 'error');
         input.focus();
         return;
       }
@@ -191,15 +236,13 @@ async function openApiKeyModal(options?: {
           });
           if (checkRes.status === 401) {
             if (saveBtn) saveBtn.disabled = false;
-            setInlineStatus('API key ditolak server. Periksa nilai KAIGOBIZ_API_KEY di file .env.', 'error');
+            setInlineStatus('API key ditolak server. Periksa kembali API key Anda.', 'error');
             input.focus();
             return;
           }
-          sessionStorage.setItem('kaigobiz_api_key', trimmed);
-          syncApiKeyButtonState();
-          setInlineStatus('API key valid dan tersimpan di sesi browser ini.', 'success');
-          await checkStatus();
-          await fetchTransactions();
+          setStoredApiKey(trimmed);
+          setInlineStatus('API key valid dan tersimpan.', 'success');
+          await refreshAllDashboardData();
           setTimeout(() => closeModal(trimmed), 600);
         } catch {
           if (saveBtn) saveBtn.disabled = false;
@@ -208,8 +251,7 @@ async function openApiKeyModal(options?: {
         return;
       }
 
-      sessionStorage.setItem('kaigobiz_api_key', trimmed);
-      syncApiKeyButtonState();
+      setStoredApiKey(trimmed);
       closeModal(trimmed);
     };
 
@@ -227,9 +269,9 @@ async function openApiKeyModal(options?: {
 
 async function promptForApiKey(): Promise<string | null> {
   return await openApiKeyModal({
-    reason: 'Server membutuhkan KAIGOBIZ_API_KEY untuk mengakses endpoint admin dan mutasi.',
-    statusText: sessionStorage.getItem('kaigobiz_api_key')
-      ? 'API key sebelumnya ditolak server. Masukkan kunci terbaru dari file .env.'
+    reason: 'Server membutuhkan API Key (milik user Anda atau KAIGOBIZ_API_KEY) untuk melanjutkan.',
+    statusText: getStoredApiKey()
+      ? 'API key sebelumnya ditolak server. Masukkan kunci yang valid atau daftar/login akun user.'
       : undefined,
     statusType: 'error',
     verifyOnSave: false,
@@ -239,7 +281,7 @@ async function promptForApiKey(): Promise<string | null> {
 async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const buildHeaders = () => {
     const headers = new Headers(init.headers || {});
-    const storedKey = sessionStorage.getItem('kaigobiz_api_key');
+    const storedKey = getStoredApiKey();
     if (storedKey) {
       headers.set('X-API-Key', storedKey);
     }
@@ -289,7 +331,7 @@ function showToast(message: string, type: 'success' | 'error' | 'info' = 'succes
 }
 
 /* ==========================================================================
-   Tab Navigation (QRIS Studio is default front tab)
+   Tab Navigation
    ========================================================================== */
 function switchTab(tabId: string) {
   const tabButtons = document.querySelectorAll<HTMLButtonElement>('.nav-tab');
@@ -329,6 +371,310 @@ function initTabs() {
 }
 
 /* ==========================================================================
+   Gateway User Account & Multi-Session Panel (Injected in #panel-session)
+   ========================================================================== */
+function ensureAccountAndSessionsHost(): HTMLElement | null {
+  const sessionPanel = document.getElementById('panel-session');
+  if (!sessionPanel) return null;
+
+  let host = document.getElementById('multi-user-session-manager');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'multi-user-session-manager';
+    host.style.marginBottom = '20px';
+    sessionPanel.insertBefore(host, sessionPanel.firstChild);
+  }
+  return host;
+}
+
+async function renderGatewayAccountAndSessions() {
+  const host = ensureAccountAndSessionsHost();
+  if (!host) return;
+
+  let meData: any = { authenticatedUser: false };
+  let sessionsData: { activeSessionId?: string | null; sessions: MultiSessionItem[]; multiSession?: boolean } = {
+    sessions: [],
+  };
+
+  try {
+    const [meRes, sessRes] = await Promise.all([
+      apiFetch('/api/v1/auth/user/me'),
+      apiFetch('/api/v1/auth/sessions'),
+    ]);
+    if (meRes.ok) meData = await meRes.json();
+    if (sessRes.ok) sessionsData = await sessRes.json();
+  } catch {}
+
+  const isLoggedInUser = Boolean(meData?.authenticatedUser && meData?.user);
+  const currentApiKey = getStoredApiKey();
+
+  const sessionsListHtml =
+    sessionsData.sessions && sessionsData.sessions.length > 0
+      ? sessionsData.sessions
+          .map((item) => {
+            const title =
+              item.label ||
+              item.session?.outlet_name ||
+              item.session?.email ||
+              item.session?.phone_number ||
+              item.id;
+            const sub = [
+              item.session?.merchant_id ? `MID: ${item.session.merchant_id}` : '',
+              item.session?.email || item.session?.phone_number || '',
+            ]
+              .filter(Boolean)
+              .join(' • ');
+
+            return `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:8px;border:1px solid ${
+                item.isActive ? 'rgba(56, 189, 248, 0.5)' : 'rgba(148, 163, 184, 0.16)'
+              };background:${item.isActive ? 'rgba(56, 189, 248, 0.08)' : 'rgba(15, 23, 42, 0.45)'};">
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:13px;color:var(--text-main);">${escapeHtml(title)}</strong>
+                    ${
+                      item.isActive
+                        ? '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.18);color:#34d399;font-weight:600;">Sesi Aktif</span>'
+                        : ''
+                    }
+                  </div>
+                  <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${escapeHtml(sub || item.id)}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  ${
+                    !item.isActive
+                      ? `<button type="button" class="btn outline small btn-switch-gobiz-session" data-session-id="${escapeHtml(
+                          item.id
+                        )}">Pakai Sesi</button>`
+                      : ''
+                  }
+                  ${
+                    isLoggedInUser
+                      ? `<button type="button" class="btn danger-outline small btn-delete-gobiz-session" data-session-id="${escapeHtml(
+                          item.id
+                        )}">Hapus</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `;
+          })
+          .join('')
+      : `<p style="font-size:12px;color:var(--text-muted);margin:0;">Belum ada sesi GoBiz tersimpan pada akun ini. Login di form GoBiz di bawah untuk menambahkan sesi.</p>`;
+
+  host.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;">
+      <!-- Card 1: Akun User & API Key -->
+      <div class="card" style="padding:18px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:15px;">Akun Gateway &amp; API Key</h3>
+            <p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">
+              Buat user &amp; password untuk mendapatkan API Key dan ruang sesi terpisah.
+            </p>
+          </div>
+          ${
+            isLoggedInUser
+              ? `<span style="font-size:11px;padding:3px 9px;border-radius:999px;background:rgba(56,189,248,0.15);color:#38bdf8;font-weight:600;">@${escapeHtml(
+                  meData.user.username
+                )}</span>`
+              : ''
+          }
+        </div>
+
+        ${
+          isLoggedInUser
+            ? `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div style="padding:10px 12px;border-radius:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.16);">
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:4px;">API Key Pribadi Anda</div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <code id="user-own-api-key" style="font-size:12px;color:#38bdf8;word-break:break-all;flex:1;">${escapeHtml(
+                  meData.user.apiKey || currentApiKey
+                )}</code>
+                <button type="button" class="btn outline small" id="btn-copy-user-apikey">Salin</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn outline small" id="btn-rotate-user-apikey">Buat Ulang API Key</button>
+              <button type="button" class="btn danger-outline small" id="btn-logout-gateway-user">Keluar Akun User</button>
+            </div>
+          </div>
+        `
+            : `
+          <div style="display:flex;gap:6px;margin-bottom:10px;">
+            <button type="button" class="btn outline small active" id="tab-user-register-mode">Daftar User Baru</button>
+            <button type="button" class="btn outline small" id="tab-user-login-mode">Login User</button>
+          </div>
+          <form id="gateway-user-auth-form" style="display:flex;flex-direction:column;gap:10px;">
+            <input type="text" id="gateway-username-input" class="input" placeholder="Username (min. 3 karakter)" required minlength="3" autocomplete="username" />
+            <input type="password" id="gateway-password-input" class="input" placeholder="Password (min. 6 karakter)" required minlength="6" autocomplete="current-password" />
+            <button type="submit" class="btn primary small" id="btn-submit-gateway-user">Daftar &amp; Dapatkan API Key</button>
+          </form>
+        `
+        }
+      </div>
+
+      <!-- Card 2: Multi-Session GoBiz -->
+      <div class="card" style="padding:18px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;font-size:15px;">Multi-Session GoBiz (${sessionsData.sessions?.length || 0})</h3>
+            <p style="margin:2px 0 0;font-size:12px;color:var(--text-muted);">
+              Kelola beberapa akun/outlet GoBiz dan pilih sesi aktif untuk QRIS &amp; mutasi.
+            </p>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;">
+          ${sessionsListHtml}
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Bind events for logged-in user
+  document.getElementById('btn-copy-user-apikey')?.addEventListener('click', async () => {
+    const keyVal = meData?.user?.apiKey || currentApiKey;
+    if (!keyVal) return;
+    const ok = await copyTextToClipboard(keyVal);
+    showToast(ok ? 'API Key user berhasil disalin' : 'Gagal menyalin API Key', ok ? 'success' : 'error');
+  });
+
+  document.getElementById('btn-rotate-user-apikey')?.addEventListener('click', async () => {
+    if (!confirm('Buat ulang API Key? API Key lama tidak akan bisa dipakai lagi.')) return;
+    try {
+      const r = await apiFetch('/api/v1/auth/user/rotate-key', { method: 'POST' });
+      const d = await r.json();
+      if (r.ok && d.apiKey) {
+        setStoredApiKey(d.apiKey);
+        showToast('API Key baru berhasil dibuat dan diterapkan', 'success');
+        await refreshAllDashboardData();
+      } else {
+        showToast(d.error || 'Gagal membuat ulang API Key', 'error');
+      }
+    } catch {
+      showToast('Gangguan jaringan saat membuat ulang API Key', 'error');
+    }
+  });
+
+  document.getElementById('btn-logout-gateway-user')?.addEventListener('click', async () => {
+    setStoredApiKey('');
+    showToast('Keluar dari akun user gateway', 'info');
+    await refreshAllDashboardData();
+  });
+
+  // Bind register / login toggle & submit
+  let userAuthMode: 'register' | 'login' = 'register';
+  const regTab = document.getElementById('tab-user-register-mode');
+  const loginTab = document.getElementById('tab-user-login-mode');
+  const submitUserBtn = document.getElementById('btn-submit-gateway-user') as HTMLButtonElement | null;
+
+  regTab?.addEventListener('click', () => {
+    userAuthMode = 'register';
+    regTab.classList.add('active');
+    loginTab?.classList.remove('active');
+    if (submitUserBtn) submitUserBtn.textContent = 'Daftar & Dapatkan API Key';
+  });
+
+  loginTab?.addEventListener('click', () => {
+    userAuthMode = 'login';
+    loginTab.classList.add('active');
+    regTab?.classList.remove('active');
+    if (submitUserBtn) submitUserBtn.textContent = 'Masuk Akun User';
+  });
+
+  const userForm = document.getElementById('gateway-user-auth-form') as HTMLFormElement | null;
+  userForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uInput = document.getElementById('gateway-username-input') as HTMLInputElement | null;
+    const pInput = document.getElementById('gateway-password-input') as HTMLInputElement | null;
+    const username = uInput?.value.trim() || '';
+    const password = pInput?.value || '';
+    if (!username || !password) return;
+
+    if (submitUserBtn) submitUserBtn.disabled = true;
+    try {
+      const endpoint =
+        userAuthMode === 'register' ? '/api/v1/auth/user/register' : '/api/v1/auth/user/login';
+      const r = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const d = await r.json();
+      if (r.ok && d.success && d.apiKey) {
+        setStoredApiKey(d.apiKey);
+        showToast(d.message || 'Berhasil masuk dan menyimpan API Key', 'success');
+        await refreshAllDashboardData();
+      } else {
+        showToast(d.error || 'Gagal memproses akun user', 'error');
+      }
+    } catch {
+      showToast('Gagal menghubungi server autentikasi user', 'error');
+    } finally {
+      if (submitUserBtn) submitUserBtn.disabled = false;
+    }
+  });
+
+  // Bind multi-session switch & delete
+  host.querySelectorAll<HTMLButtonElement>('.btn-switch-gobiz-session').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.getAttribute('data-session-id');
+      if (!targetId) return;
+      btn.disabled = true;
+      try {
+        const r = await apiFetch('/api/v1/auth/sessions/switch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: targetId }),
+        });
+        const d = await r.json();
+        if (r.ok && d.success) {
+          showToast('Sesi GoBiz aktif berhasil diganti', 'success');
+          await refreshAllDashboardData();
+        } else {
+          showToast(d.error || 'Gagal mengganti sesi', 'error');
+        }
+      } catch {
+        showToast('Gangguan jaringan saat mengganti sesi', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+
+  host.querySelectorAll<HTMLButtonElement>('.btn-delete-gobiz-session').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const targetId = btn.getAttribute('data-session-id');
+      if (!targetId || !confirm('Hapus sesi GoBiz ini dari daftar?')) return;
+      btn.disabled = true;
+      try {
+        const r = await apiFetch(`/api/v1/auth/sessions/${encodeURIComponent(targetId)}`, {
+          method: 'DELETE',
+        });
+        const d = await r.json();
+        if (r.ok && d.success) {
+          showToast('Sesi GoBiz dihapus', 'info');
+          await refreshAllDashboardData();
+        } else {
+          showToast(d.error || 'Gagal menghapus sesi', 'error');
+        }
+      } catch {
+        showToast('Gangguan jaringan saat menghapus sesi', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function refreshAllDashboardData() {
+  await checkStatus();
+  await renderGatewayAccountAndSessions();
+  await fetchTransactions();
+}
+
+/* ==========================================================================
    System Status & Session Info
    ========================================================================== */
 async function checkStatus() {
@@ -354,7 +700,9 @@ async function checkStatus() {
     if (isSessionConnected && data.session) {
       if (badge && badgeText) {
         badge.className = 'status-pill online';
-        badgeText.textContent = 'GoBiz Aktif';
+        badgeText.textContent = data.user?.username
+          ? `GoBiz Aktif (${data.user.username})`
+          : 'GoBiz Aktif';
       }
       if (sessionStatStatus) sessionStatStatus.textContent = 'Aktif';
       if (sessionStatOutlet) {
@@ -417,28 +765,14 @@ async function checkStatus() {
 
           <div class="session-actions-row">
             <button type="button" class="btn outline small" id="btn-refresh-session-token">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>
-              </svg>
               <span>Perbarui Token</span>
             </button>
 
             <button type="button" class="btn outline small" id="btn-refresh-session-profile">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/>
-                <path d="M21 3v5h-5"/>
-                <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/>
-                <path d="M8 16H3v5"/>
-              </svg>
               <span>Segarkan Data GoBiz</span>
             </button>
 
             <button type="button" class="btn danger-outline small" id="btn-logout-session">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-                <polyline points="16 17 21 12 16 7"/>
-                <line x1="21" x2="9" y1="12" y2="12"/>
-              </svg>
               <span>Putuskan Sesi</span>
             </button>
           </div>
@@ -458,7 +792,7 @@ async function checkStatus() {
             const d = await r.json();
             if (r.ok && d.success) {
               showToast('Token sesi GoBiz berhasil diperbarui tanpa OTP', 'success');
-              await checkStatus();
+              await refreshAllDashboardData();
             } else {
               showToast(d.error || 'Gagal memperbarui token sesi', 'error');
             }
@@ -478,7 +812,7 @@ async function checkStatus() {
             const d = await r.json();
             if (r.ok && d.success) {
               showToast('Data merchant GoBiz berhasil diperbarui', 'success');
-              await checkStatus();
+              await refreshAllDashboardData();
             } else {
               showToast(d.error || 'Gagal menyinkronkan profil', 'error');
             }
@@ -496,7 +830,7 @@ async function checkStatus() {
             const r = await apiFetch('/api/v1/auth/logout', { method: 'POST' });
             if (r.ok) {
               showToast('Sesi GoBiz berhasil diputuskan', 'info');
-              await checkStatus();
+              await refreshAllDashboardData();
             }
           } catch {
             showToast('Gagal memutuskan sesi', 'error');
@@ -517,20 +851,12 @@ async function checkStatus() {
         if (needsRelogin) {
           sessionInfoContainer.innerHTML = `
             <div class="template-banner warning" style="margin: 0 0 16px; border-radius: 8px;">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
-                <line x1="12" y1="9" x2="12" y2="13"/>
-                <line x1="12" y1="17" x2="12.01" y2="17"/>
-              </svg>
               <div class="template-banner-text">
                 <strong>Sesi GoBiz Kedaluwarsa</strong><br>
                 Token otentikasi sudah tidak valid dan tidak dapat diperbarui otomatis. Silakan login ulang menggunakan email &amp; password atau nomor GoBiz Anda di formulir di bawah ini.
               </div>
             </div>
             <div class="empty-state" style="padding: 8px 12px;">
-              <p style="color: var(--text-muted); font-size: 13px;">
-                Masukkan kredensial GoBiz Anda untuk menghubungkan ulang akun, atau coba pulihkan sesi dari profil browser terlebih dahulu.
-              </p>
               <button type="button" class="btn outline small" id="btn-recover-session-token" style="margin-top: 8px;">
                 <span>Coba Pulihkan Tanpa OTP</span>
               </button>
@@ -546,8 +872,7 @@ async function checkStatus() {
               const d = await r.json();
               if (r.ok && d.success) {
                 showToast('Sesi GoBiz berhasil dipulihkan tanpa OTP', 'success');
-                await checkStatus();
-                await fetchTransactions();
+                await refreshAllDashboardData();
               } else {
                 showToast(d.error || 'Sesi tidak dapat dipulihkan otomatis, silakan login ulang', 'error');
               }
@@ -561,7 +886,7 @@ async function checkStatus() {
           sessionInfoContainer.innerHTML = `
             <div class="empty-state" style="padding: 24px 12px;">
               <p style="color: var(--text-muted); font-size: 13px;">
-                Sesi merchant GoBiz belum terhubung. Masuk menggunakan Email &amp; Password atau Nomor Handphone di formulir sebelah untuk menghubungkan akun GoBiz Anda.
+                Sesi merchant GoBiz belum terhubung. Masuk menggunakan Email &amp; Password atau Nomor Handphone di formulir sebelah untuk menghubungkan atau menambah sesi GoBiz Anda.
               </p>
             </div>
           `;
@@ -588,7 +913,7 @@ async function checkStatus() {
 }
 
 /* ==========================================================================
-   Metrics Ribbon (Real Data Only - Zero Mock)
+   Metrics & Transactions
    ========================================================================== */
 function updateMetrics() {
   const volumeEl = document.getElementById('stat-total-volume');
@@ -599,26 +924,12 @@ function updateMetrics() {
   const completed = allTransactions.filter((tx) => tx.status === 'COMPLETED');
   const totalVolume = completed.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
 
-  if (volumeEl) {
-    volumeEl.textContent = `Rp ${totalVolume.toLocaleString('id-ID')}`;
-  }
-
-  if (txCountEl) {
-    txCountEl.textContent = allTransactions.length.toString();
-  }
-
-  if (badgeCountEl) {
-    badgeCountEl.textContent = allTransactions.length.toString();
-  }
-
-  if (ratioEl) {
-    ratioEl.textContent = `${completed.length} Berhasil`;
-  }
+  if (volumeEl) volumeEl.textContent = `Rp ${totalVolume.toLocaleString('id-ID')}`;
+  if (txCountEl) txCountEl.textContent = allTransactions.length.toString();
+  if (badgeCountEl) badgeCountEl.textContent = allTransactions.length.toString();
+  if (ratioEl) ratioEl.textContent = `${completed.length} Berhasil`;
 }
 
-/* ==========================================================================
-   Transactions Ledger Table & Real Data Rendering
-   ========================================================================== */
 function renderTransactions() {
   const container = document.getElementById('tx-table-container');
   if (!container) return;
@@ -639,10 +950,6 @@ function renderTransactions() {
     if (isSearching) {
       container.innerHTML = `
         <div class="empty-state">
-          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="8"/>
-            <path d="m21 21-4.3-4.3"/>
-          </svg>
           <p>Tidak ditemukan mutasi yang cocok dengan kriteria pencarian.</p>
         </div>
       `;
@@ -652,12 +959,6 @@ function renderTransactions() {
     if (!isSessionConnected) {
       container.innerHTML = `
         <div class="empty-state" style="padding: 40px 24px;">
-          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-dim);" aria-hidden="true">
-            <rect width="18" height="18" x="3" y="3" rx="2"/>
-            <path d="M9 9h6"/>
-            <path d="M9 13h6"/>
-            <path d="M9 17h4"/>
-          </svg>
           <p style="font-weight: 600; color: var(--text-main); font-size: 15px; margin-top: 4px;">Sesi GoBiz Belum Terhubung</p>
           <p style="max-width: 440px; font-size: 13px; color: var(--text-muted); line-height: 1.6;">
             Mutasi transaksi ditarik langsung secara riil dari akun GoBiz aktif. Masuk ke akun GoBiz Anda pada tab Sesi GoBiz untuk mulai menyinkronkan data mutasi riil.
@@ -676,12 +977,6 @@ function renderTransactions() {
 
     container.innerHTML = `
       <div class="empty-state">
-        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect width="18" height="18" x="3" y="3" rx="2"/>
-          <path d="M9 9h6"/>
-          <path d="M9 13h6"/>
-          <path d="M9 17h4"/>
-        </svg>
         <p style="font-weight: 600; color: var(--text-main);">Belum Ada Riwayat Mutasi</p>
         <p style="max-width: 380px; font-size: 13px; color: var(--text-muted);">
           Sesi GoBiz aktif. Mutasi akan muncul secara otomatis saat pembayaran QRIS pelanggan berhasil diterima.
@@ -925,25 +1220,6 @@ function initQrisStudio() {
             } catch {}
           }
 
-          const w = canvas.width;
-          const h = canvas.height;
-          if (h > 1.2 * w) {
-            canvas.width = w;
-            canvas.height = Math.floor(h * 0.6);
-            ctx.drawImage(img, 0, Math.floor(h * 0.15), w, canvas.height, 0, 0, w, canvas.height);
-            try {
-              const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-              const code = jsQR(imageData.data, canvas.width, canvas.height, {
-                inversionAttempts: 'attemptBoth',
-              });
-              if (code && code.data) {
-                const raw = code.data.trim();
-                const idx = raw.indexOf('000201');
-                return resolve(idx !== -1 ? raw.substring(idx) : raw);
-              }
-            } catch {}
-          }
-
           resolve(null);
         };
         img.src = reader.result as string;
@@ -975,32 +1251,6 @@ function initQrisStudio() {
         return;
       }
 
-      if ('BarcodeDetector' in window) {
-        try {
-          const barcodeDetector = new (window as any).BarcodeDetector({ formats: ['qr_code'] });
-          const imgBitmap = await createImageBitmap(file);
-          const detected = await barcodeDetector.detect(imgBitmap);
-          if (detected && detected.length > 0) {
-            const rawVal = detected[0].rawValue || '';
-            const idx = rawVal.indexOf('000201');
-            const candidate = idx !== -1 ? rawVal.substring(idx) : rawVal;
-            if (candidate && candidate.length > 20) {
-              if (templateStringInput) templateStringInput.value = candidate;
-              if (templateCollapsible) {
-                templateCollapsible.style.display = 'block';
-                if (btnToggleTemplate) btnToggleTemplate.textContent = 'Tutup Formulir';
-              }
-              showToast('QRIS berhasil dideteksi dari perangkat! Klik Simpan & Aktifkan.', 'success');
-              if (btnUploadQrImg) {
-                btnUploadQrImg.removeAttribute('disabled');
-                btnUploadQrImg.innerHTML = origBtnHtml;
-              }
-              return;
-            }
-          }
-        } catch {}
-      }
-
       const reader = new FileReader();
       reader.onload = async () => {
         const imageBase64 = reader.result as string;
@@ -1013,9 +1263,7 @@ function initQrisStudio() {
           const result = await res.json();
           const decodedQr = result.qrString || result.qrisString;
           if (res.ok && result.success && decodedQr) {
-            if (templateStringInput) {
-              templateStringInput.value = decodedQr;
-            }
+            if (templateStringInput) templateStringInput.value = decodedQr;
             if (templateCollapsible) {
               templateCollapsible.style.display = 'block';
               if (btnToggleTemplate) btnToggleTemplate.textContent = 'Tutup Formulir';
@@ -1053,41 +1301,6 @@ function initQrisStudio() {
     const file = qrisImageFile.files?.[0];
     if (file) {
       processQrFile(file);
-    }
-  });
-
-  const dropTargets = [templateStringInput, templateCollapsible].filter(Boolean) as HTMLElement[];
-  dropTargets.forEach((target) => {
-    target.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      target.style.outline = '2px dashed var(--primary, #3b82f6)';
-    });
-    target.addEventListener('dragleave', () => {
-      target.style.outline = '';
-    });
-    target.addEventListener('drop', (e: DragEvent) => {
-      e.preventDefault();
-      target.style.outline = '';
-      const file = e.dataTransfer?.files?.[0];
-      if (file) {
-        showToast('File QR terdeteksi dari drag & drop, memindai...', 'info');
-        processQrFile(file);
-      }
-    });
-  });
-
-  window.addEventListener('paste', (e: ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i++) {
-      if (items[i].type.indexOf('image') !== -1) {
-        const file = items[i].getAsFile();
-        if (file) {
-          showToast('Gambar QR terdeteksi dari papan klip (clipboard), memindai...', 'info');
-          processQrFile(file);
-          break;
-        }
-      }
     }
   });
 
@@ -1169,18 +1382,11 @@ function initQrisStudio() {
       previewStatusTag.className = 'status-tag expired';
       previewStatusTag.textContent = 'Kedaluwarsa';
     }
-    if (previewTimerBadge) {
-      previewTimerBadge.style.display = 'none';
-    }
+    if (previewTimerBadge) previewTimerBadge.style.display = 'none';
     if (previewQrImage && previewPlaceholder) {
       previewQrImage.classList.remove('visible');
       previewPlaceholder.classList.remove('hidden');
       previewPlaceholder.innerHTML = `
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--danger);" aria-hidden="true">
-          <circle cx="12" cy="12" r="10"/>
-          <line x1="12" y1="8" x2="12" y2="12"/>
-          <line x1="12" y1="16" x2="12.01" y2="16"/>
-        </svg>
         <span style="color: var(--danger); font-weight: 700;">Waktu Pembayaran Habis</span>
         <span style="font-size: 11px; color: var(--text-dim);">Kode QR telah kedaluwarsa otomatis</span>
       `;
@@ -1198,9 +1404,7 @@ function initQrisStudio() {
       previewStatusTag.className = 'status-tag paid';
       previewStatusTag.textContent = 'Berhasil Dibayar';
     }
-    if (previewTimerBadge) {
-      previewTimerBadge.style.display = 'none';
-    }
+    if (previewTimerBadge) previewTimerBadge.style.display = 'none';
     showToast(`Pembayaran Sukses: Order ${data.orderId || 'transaksi'} telah terverifikasi!`, 'success');
     fetchTransactions();
   }
@@ -1417,16 +1621,7 @@ function initQrisStudio() {
     } finally {
       if (btnGenerate) {
         btnGenerate.disabled = false;
-        btnGenerate.innerHTML = `
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect width="5" height="5" x="3" y="3" rx="1"/>
-            <rect width="5" height="5" x="16" y="3" rx="1"/>
-            <rect width="5" height="5" x="3" y="16" rx="1"/>
-            <path d="M21 16h-3a2 2 0 0 0-2 2v3"/>
-            <path d="M12 7v3a2 2 0 0 1-2 2H7"/>
-          </svg>
-          <span>Generate &amp; Perbarui Preview</span>
-        `;
+        btnGenerate.innerHTML = '<span>Generate &amp; Perbarui Preview</span>';
       }
     }
   });
@@ -1434,11 +1629,7 @@ function initQrisStudio() {
   btnCopyPayload?.addEventListener('click', async () => {
     if (!currentQrisPayload) return;
     const ok = await copyTextToClipboard(currentQrisPayload);
-    if (ok) {
-      showToast('Payload string EMVCo berhasil disalin ke papan klip', 'success');
-    } else {
-      showToast('Gagal menyalin ke papan klip', 'error');
-    }
+    showToast(ok ? 'Payload string EMVCo berhasil disalin ke papan klip' : 'Gagal menyalin ke papan klip', ok ? 'success' : 'error');
   });
 
   btnDownloadQr?.addEventListener('click', () => {
@@ -1511,9 +1702,9 @@ function initSessionTab() {
 
   function setSubmitIdleText() {
     if (btnRequestOtpLabel) {
-      btnRequestOtpLabel.textContent = currentMode === 'email' ? 'Masuk dengan Email' : 'Minta Kode OTP';
+      btnRequestOtpLabel.textContent = currentMode === 'email' ? 'Masuk / Tambah Sesi Email' : 'Minta Kode OTP';
     } else if (btnRequestOtp) {
-      btnRequestOtp.innerHTML = `<span>${currentMode === 'email' ? 'Masuk dengan Email' : 'Minta Kode OTP'}</span>`;
+      btnRequestOtp.innerHTML = `<span>${currentMode === 'email' ? 'Masuk / Tambah Sesi Email' : 'Minta Kode OTP'}</span>`;
     }
   }
 
@@ -1566,7 +1757,7 @@ function initSessionTab() {
     e.preventDefault();
     hideOtpMessage();
 
-    const bodyPayload: Record<string, unknown> = { force: true };
+    const bodyPayload: Record<string, unknown> = { force: true, setActive: true };
 
     if (currentMode === 'email') {
       const email = emailInput?.value.trim() || '';
@@ -1608,8 +1799,7 @@ function initSessionTab() {
         const successMsg = data.message || 'Sesi GoBiz berhasil terhubung';
         showToast(successMsg, 'success');
         showOtpMessage(successMsg, 'success');
-        await checkStatus();
-        await fetchTransactions();
+        await refreshAllDashboardData();
       } else if (res.ok && data.success && data.otpToken) {
         currentOtpToken = data.otpToken;
         const phone = String(bodyPayload.phone || currentPhone);
@@ -1660,6 +1850,7 @@ function initSessionTab() {
           phone: currentPhone,
           otp,
           otpToken: currentOtpToken,
+          setActive: true,
         }),
       });
 
@@ -1670,8 +1861,7 @@ function initSessionTab() {
         showOtpMessage('Sesi GoBiz berhasil terverifikasi dan aktif.', 'success');
         if (otpVerifyForm) otpVerifyForm.style.display = 'none';
         if (otpInput) otpInput.value = '';
-        await checkStatus();
-        await fetchTransactions();
+        await refreshAllDashboardData();
       } else {
         showOtpMessage(data.error || 'Verifikasi OTP tidak berhasil. Periksa kembali kode Anda.', 'error');
       }
@@ -1694,7 +1884,7 @@ function initSessionTab() {
 }
 
 /* ==========================================================================
-   Header Utilities (Copy Widget Script Tag)
+   Header Utilities
    ========================================================================== */
 async function copyTextToClipboard(text: string): Promise<boolean> {
   if (navigator.clipboard && window.isSecureContext) {
@@ -1727,11 +1917,7 @@ function initHeaderControls() {
   copyBtn?.addEventListener('click', async () => {
     const scriptTag = `<script src="${window.location.origin}/kaigobiz.js"></script>`;
     const ok = await copyTextToClipboard(scriptTag);
-    if (ok) {
-      showToast('Tag script widget <script> berhasil disalin', 'success');
-    } else {
-      showToast('Gagal menyalin tag script. Silakan salin manual: ' + scriptTag, 'error');
-    }
+    showToast(ok ? 'Tag script widget <script> berhasil disalin' : 'Gagal menyalin tag script: ' + scriptTag, ok ? 'success' : 'error');
   });
 
   syncApiKeyButtonState();
@@ -1751,6 +1937,5 @@ document.addEventListener('DOMContentLoaded', async () => {
   initQrisStudio();
   initSessionTab();
 
-  await checkStatus();
-  await fetchTransactions();
+  await refreshAllDashboardData();
 });
