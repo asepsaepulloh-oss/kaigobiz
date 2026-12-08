@@ -331,6 +331,223 @@ function showToast(message: string, type: 'success' | 'error' | 'info' = 'succes
 }
 
 /* ==========================================================================
+   Auth Gate on Main Page (Register / Login before Dashboard)
+   ========================================================================== */
+function ensureAuthGateContainer(): HTMLElement | null {
+  let gate = document.getElementById('gateway-auth-gate');
+  if (gate) return gate;
+
+  const anchor =
+    document.querySelector('main') ||
+    document.getElementById('panel-qris')?.parentElement ||
+    document.body;
+
+  gate = document.createElement('section');
+  gate.id = 'gateway-auth-gate';
+  gate.style.maxWidth = '460px';
+  gate.style.margin = '48px auto';
+  gate.style.padding = '0 16px';
+
+  if (anchor === document.body) {
+    document.body.appendChild(gate);
+  } else {
+    anchor.parentElement?.insertBefore(gate, anchor);
+  }
+  return gate;
+}
+
+function setDashboardMainVisible(visible: boolean) {
+  const mainEl = document.querySelector('main') as HTMLElement | null;
+  if (mainEl) {
+    mainEl.style.display = visible ? '' : 'none';
+    return;
+  }
+  ['panel-qris', 'panel-transactions', 'panel-session'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = visible ? '' : 'none';
+  });
+}
+
+async function syncAuthGate(): Promise<boolean> {
+  const gate = ensureAuthGateContainer();
+  if (!gate) return true;
+
+  let isAuthenticated = false;
+  let currentUser: { id: string; username: string; apiKey?: string } | null = null;
+
+  const storedKey = getStoredApiKey();
+  if (storedKey) {
+    try {
+      const res = await fetch('/api/v1/auth/user/me', {
+        headers: { 'X-API-Key': storedKey },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.authenticatedUser && data?.user) {
+          isAuthenticated = true;
+          currentUser = data.user;
+        }
+      }
+    } catch {}
+  }
+
+  if (isAuthenticated && currentUser) {
+    gate.style.display = 'none';
+    setDashboardMainVisible(true);
+    return true;
+  }
+
+  setDashboardMainVisible(false);
+  gate.style.display = 'block';
+
+  const inputStyle =
+    'width:100%;box-sizing:border-box;padding:11px 13px;border-radius:10px;border:1px solid rgba(148,163,184,0.2);background:rgba(10,16,30,0.82);color:#f1f5f9;font-size:13.5px;outline:none;transition:border-color .15s ease,box-shadow .15s ease;';
+
+  gate.innerHTML = `
+    <div class="card" style="padding:26px;border-radius:16px;border:1px solid rgba(148,163,184,0.18);box-shadow:0 20px 50px rgba(0,0,0,0.45);">
+      <div style="margin-bottom:18px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#38bdf8;margin-bottom:6px;">
+          KaiGoBiz Access
+        </div>
+        <h2 style="margin:0;font-size:20px;font-weight:700;color:#f8fafc;">
+          Masuk atau Daftar Akun
+        </h2>
+        <p style="margin:6px 0 0;font-size:13px;color:#94a3b8;line-height:1.5;">
+          Silakan daftar akun baru atau login untuk mendapatkan API Key dan mengakses dashboard.
+        </p>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;padding:4px;border-radius:10px;background:rgba(10,16,30,0.85);border:1px solid rgba(148,163,184,0.15);margin-bottom:18px;gap:4px;">
+        <button type="button" id="gate-tab-register" style="padding:8px 12px;border-radius:7px;border:none;font-size:12.5px;font-weight:600;cursor:pointer;background:rgba(56,189,248,0.18);color:#38bdf8;">
+          Daftar
+        </button>
+        <button type="button" id="gate-tab-login" style="padding:8px 12px;border-radius:7px;border:none;font-size:12.5px;font-weight:600;cursor:pointer;background:transparent;color:#94a3b8;">
+          Login
+        </button>
+      </div>
+
+      <form id="gate-auth-form" style="display:flex;flex-direction:column;gap:14px;">
+        <div>
+          <label for="gate-username" style="display:block;font-size:12px;font-weight:500;color:#cbd5e1;margin-bottom:6px;">
+            Username
+          </label>
+          <input type="text" id="gate-username" style="${inputStyle}" placeholder="Masukkan username (min. 3 karakter)" required minlength="3" autocomplete="username" />
+        </div>
+        <div>
+          <label for="gate-password" style="display:block;font-size:12px;font-weight:500;color:#cbd5e1;margin-bottom:6px;">
+            Password
+          </label>
+          <input type="password" id="gate-password" style="${inputStyle}" placeholder="Masukkan password (min. 6 karakter)" required minlength="6" autocomplete="current-password" />
+        </div>
+        <div id="gate-auth-error" style="display:none;padding:10px 12px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);color:#fca5a5;font-size:12.5px;"></div>
+        <button type="submit" class="btn primary" id="gate-submit-btn" style="width:100%;justify-content:center;padding:11px 16px;margin-top:2px;">
+          Daftar &amp; Masuk
+        </button>
+      </form>
+
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(148,163,184,0.12);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span style="font-size:12px;color:#94a3b8;">Sudah punya API Key?</span>
+        <button type="button" class="btn outline small" id="gate-use-apikey-btn">Gunakan API Key</button>
+      </div>
+    </div>
+  `;
+
+  gate.querySelectorAll<HTMLInputElement>('input').forEach((inp) => {
+    inp.addEventListener('focus', () => {
+      inp.style.borderColor = 'rgba(56,189,248,0.65)';
+      inp.style.boxShadow = '0 0 0 3px rgba(56,189,248,0.14)';
+    });
+    inp.addEventListener('blur', () => {
+      inp.style.borderColor = 'rgba(148,163,184,0.2)';
+      inp.style.boxShadow = 'none';
+    });
+  });
+
+  let mode: 'register' | 'login' = 'register';
+  const regBtn = document.getElementById('gate-tab-register') as HTMLButtonElement | null;
+  const loginBtn = document.getElementById('gate-tab-login') as HTMLButtonElement | null;
+  const submitBtn = document.getElementById('gate-submit-btn') as HTMLButtonElement | null;
+  const errBox = document.getElementById('gate-auth-error') as HTMLElement | null;
+
+  const setMode = (nextMode: 'register' | 'login') => {
+    mode = nextMode;
+    if (regBtn) {
+      regBtn.style.background = mode === 'register' ? 'rgba(56,189,248,0.18)' : 'transparent';
+      regBtn.style.color = mode === 'register' ? '#38bdf8' : '#94a3b8';
+    }
+    if (loginBtn) {
+      loginBtn.style.background = mode === 'login' ? 'rgba(56,189,248,0.18)' : 'transparent';
+      loginBtn.style.color = mode === 'login' ? '#38bdf8' : '#94a3b8';
+    }
+    if (submitBtn) {
+      submitBtn.textContent = mode === 'register' ? 'Daftar & Masuk' : 'Login';
+    }
+    if (errBox) {
+      errBox.style.display = 'none';
+      errBox.textContent = '';
+    }
+  };
+
+  regBtn?.addEventListener('click', () => setMode('register'));
+  loginBtn?.addEventListener('click', () => setMode('login'));
+
+  document.getElementById('gate-use-apikey-btn')?.addEventListener('click', async () => {
+    const key = await openApiKeyModal({
+      reason: 'Masukkan API Key user (kgb_...) atau API Key gateway untuk masuk.',
+      verifyOnSave: true,
+    });
+    if (key) {
+      await refreshAllDashboardData();
+    }
+  });
+
+  const form = document.getElementById('gate-auth-form') as HTMLFormElement | null;
+  form?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const uEl = document.getElementById('gate-username') as HTMLInputElement | null;
+    const pEl = document.getElementById('gate-password') as HTMLInputElement | null;
+    const username = uEl?.value.trim() || '';
+    const password = pEl?.value || '';
+    if (!username || !password) return;
+
+    if (errBox) {
+      errBox.style.display = 'none';
+      errBox.textContent = '';
+    }
+    if (submitBtn) submitBtn.disabled = true;
+
+    try {
+      const endpoint =
+        mode === 'register' ? '/api/v1/auth/user/register' : '/api/v1/auth/user/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success && data.apiKey) {
+        setStoredApiKey(data.apiKey);
+        showToast(data.message || 'Berhasil masuk', 'success');
+        await refreshAllDashboardData();
+      } else if (errBox) {
+        errBox.textContent = data.error || 'Gagal autentikasi akun';
+        errBox.style.display = 'block';
+      }
+    } catch {
+      if (errBox) {
+        errBox.textContent = 'Gagal menghubungi server autentikasi';
+        errBox.style.display = 'block';
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  return false;
+}
+
+/* ==========================================================================
    Tab Navigation
    ========================================================================== */
 function switchTab(tabId: string) {
@@ -481,7 +698,7 @@ async function renderGatewayAccountAndSessions() {
           <div>
             <h3 style="margin:0;font-size:16px;font-weight:700;color:#f8fafc;letter-spacing:-0.01em;">Akun Gateway &amp; API Key</h3>
             <p style="margin:4px 0 0;font-size:12.5px;color:#94a3b8;line-height:1.45;">
-              Buat user &amp; password untuk mendapatkan API Key dan ruang sesi terpisah.
+              Kelola API Key pribadi, rotasi key, atau keluar dari akun user.
             </p>
           </div>
           ${
@@ -712,6 +929,9 @@ async function renderGatewayAccountAndSessions() {
 }
 
 async function refreshAllDashboardData() {
+  const authed = await syncAuthGate();
+  if (!authed) return;
+
   await checkStatus();
   await renderGatewayAccountAndSessions();
   await fetchTransactions();
