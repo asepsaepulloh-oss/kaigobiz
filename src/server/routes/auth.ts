@@ -73,6 +73,7 @@ export function sanitizeSession(session: SessionData | null) {
   if (!session) return null;
   return {
     phone_number: session.phone_number,
+    email: (session as any).email,
     outlet_name: session.outlet_name,
     owner_name: session.owner_name,
     merchant_id: session.merchant_id,
@@ -133,7 +134,7 @@ auth.post('/refresh', async (c) => {
   if (manager.needsRelogin) {
     return c.json(
       {
-        error: 'Token sesi sudah tidak valid atau dicabut oleh GoBiz. Silakan login ulang via OTP.',
+        error: 'Token sesi sudah tidak valid atau dicabut oleh GoBiz. Silakan login ulang.',
         code: 'RELOGIN_REQUIRED',
         health,
       },
@@ -230,7 +231,7 @@ let verifyWindowStart = 0;
 auth.post('/request-otp', async (c) => {
   if (workerBusy) {
     return c.json(
-      { error: 'Proses login OTP sedang berjalan. Tunggu hingga selesai atau panggil logout terlebih dahulu.' },
+      { error: 'Proses login sedang berjalan. Tunggu hingga selesai atau panggil logout terlebih dahulu.' },
       409
     );
   }
@@ -242,23 +243,32 @@ auth.post('/request-otp', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
 
-  const { phone, force } = body || {};
-  if (!phone) return c.json({ error: 'Phone number is required' }, 400);
+  const { phone, email, password, force } = body || {};
+  const cleanEmail = typeof email === 'string' ? email.trim() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+  const isEmailLogin = !!cleanEmail;
 
-  const cleanPhone = String(phone).replace(/\D/g, '');
-  if (!cleanPhone || cleanPhone.length < 8 || cleanPhone.length > 15) {
-    return c.json({ error: 'Invalid phone number format' }, 400);
+  const cleanPhone = String(phone || '').replace(/\D/g, '');
+  if (!isEmailLogin) {
+    if (!cleanPhone || cleanPhone.length < 8 || cleanPhone.length > 15) {
+      return c.json({ error: 'Invalid phone number format' }, 400);
+    }
+  } else if (!rawPassword) {
+    return c.json({ error: 'Password is required for email login' }, 400);
   }
 
-  const cleanNormalized = formatGoBizPhone(cleanPhone);
+  const cleanNormalized = !isEmailLogin ? formatGoBizPhone(cleanPhone) : '';
   const existingSession = await manager.getSession();
   const existingNormalized = formatGoBizPhone(existingSession?.phone_number || '');
 
+  const isSameAccount = isEmailLogin
+    ? !!(existingSession as any)?.email &&
+      String((existingSession as any).email).toLowerCase() === cleanEmail.toLowerCase()
+    : !!(existingNormalized && cleanNormalized && existingNormalized === cleanNormalized);
+
   if (
     existingSession &&
-    existingNormalized &&
-    cleanNormalized &&
-    existingNormalized === cleanNormalized &&
+    isSameAccount &&
     !manager.isHardExpired(existingSession) &&
     !manager.needsRelogin &&
     !force
@@ -266,61 +276,63 @@ auth.post('/request-otp', async (c) => {
     return c.json(
       {
         error:
-          'Sesi GoBiz untuk nomor ini masih aktif. Gunakan tombol Perbarui Token untuk memperpanjang sesi tanpa OTP, atau kirim force: true jika benar-benar ingin login ulang.',
+          'Sesi GoBiz untuk akun ini masih aktif. Gunakan tombol Perbarui Token untuk memperpanjang sesi tanpa login ulang, atau kirim force: true jika ingin login ulang.',
         code: 'SESSION_ALREADY_ACTIVE',
       },
       409
     );
   }
 
-  const otpCheck = await checkOtpRequestAllowed(storage, cleanPhone);
-  if (!otpCheck.allowed) {
-    return c.json(
-      {
-        error: otpCheck.reason,
-        code: 'OTP_RATE_LIMITED',
-        retryAfterSeconds: otpCheck.retryAfterSeconds,
-        scope: otpCheck.scope,
-      },
-      429
-    );
-  }
+  if (!isEmailLogin) {
+    const otpCheck = await checkOtpRequestAllowed(storage, cleanPhone);
+    if (!otpCheck.allowed) {
+      return c.json(
+        {
+          error: otpCheck.reason,
+          code: 'OTP_RATE_LIMITED',
+          retryAfterSeconds: otpCheck.retryAfterSeconds,
+          scope: otpCheck.scope,
+        },
+        429
+      );
+    }
 
-  const deviceId =
-    existingNormalized === cleanNormalized && existingSession?.device_id
-      ? existingSession.device_id
-      : crypto.randomUUID();
+    const deviceId =
+      existingNormalized === cleanNormalized && existingSession?.device_id
+        ? existingSession.device_id
+        : crypto.randomUUID();
 
-  if (process.env.KAIGOBIZ_LOGIN_MODE !== 'browser') {
-    try {
-      const result = await client.requestOTP(cleanPhone, deviceId);
-      if (result && result.otpToken) {
-        await recordOtpRequest(storage, cleanPhone);
-        pendingDeviceId = result.deviceId;
-        return c.json({ success: true, ...result });
-      }
-    } catch (err: any) {
-      if (err?.isRateLimited || err?.status === 429) {
-        await recordOtpRequest(storage, cleanPhone);
-        await manager.recordApiRateLimit(err);
-        const retryAfterSeconds = err.retryAfterMs ? Math.ceil(err.retryAfterMs / 1000) : 300;
-        return c.json(
-          {
-            error:
-              'GoBiz membatasi permintaan OTP sementara (HTTP 429). Tunggu beberapa saat agar nomor tidak terblokir.',
-            code: 'GOBIZ_OTP_RATE_LIMITED',
-            retryAfterSeconds,
-          },
-          429
-        );
-      }
+    if (process.env.KAIGOBIZ_LOGIN_MODE !== 'browser') {
+      try {
+        const result = await client.requestOTP(cleanPhone, deviceId);
+        if (result && result.otpToken) {
+          await recordOtpRequest(storage, cleanPhone);
+          pendingDeviceId = result.deviceId;
+          return c.json({ success: true, ...result });
+        }
+      } catch (err: any) {
+        if (err?.isRateLimited || err?.status === 429) {
+          await recordOtpRequest(storage, cleanPhone);
+          await manager.recordApiRateLimit(err);
+          const retryAfterSeconds = err.retryAfterMs ? Math.ceil(err.retryAfterMs / 1000) : 300;
+          return c.json(
+            {
+              error:
+                'GoBiz membatasi permintaan OTP sementara (HTTP 429). Tunggu beberapa saat agar nomor tidak terblokir.',
+              code: 'GOBIZ_OTP_RATE_LIMITED',
+              retryAfterSeconds,
+            },
+            429
+          );
+        }
 
-      if (err?.status === 400 || err?.status === 422) {
-        const msg =
-          err?.response?.data?.errors?.[0]?.message ||
-          err?.response?.data?.message ||
-          'Permintaan OTP ditolak oleh GoBiz';
-        return c.json({ error: msg }, 400);
+        if (err?.status === 400 || err?.status === 422) {
+          const msg =
+            err?.response?.data?.errors?.[0]?.message ||
+            err?.response?.data?.message ||
+            'Permintaan OTP ditolak oleh GoBiz';
+          return c.json({ error: msg }, 400);
+        }
       }
     }
   }
@@ -342,13 +354,17 @@ auth.post('/request-otp', async (c) => {
     activeStateFile = stateFile;
     activeCommandFile = commandFile;
 
-    const worker = spawn(
-      'python3',
-      [WORKER_SCRIPT, cleanPhone, '--state-file', stateFile, '--command-file', commandFile],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    );
+    const workerArgs = isEmailLogin
+      ? [WORKER_SCRIPT, '--email', cleanEmail, '--state-file', stateFile, '--command-file', commandFile]
+      : [WORKER_SCRIPT, cleanPhone, '--state-file', stateFile, '--command-file', commandFile];
+
+    const worker = spawn('python3', workerArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        ...(isEmailLogin ? { KAIGOBIZ_LOGIN_PASSWORD: rawPassword } : {}),
+      },
+    });
     activeWorker = worker;
 
     worker.stdout?.on('data', (chunk) => {
@@ -375,9 +391,10 @@ auth.post('/request-otp', async (c) => {
       if (fs.existsSync(stateFile)) {
         try {
           const state = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
+
           if (state.status === 'already_authenticated' && state.session?.access_token) {
             const restored: SessionData = {
-              ...(existingNormalized === cleanNormalized && existingSession ? existingSession : {}),
+              ...(isSameAccount && existingSession ? existingSession : {}),
               ...state.session,
               updated_at: new Date().toISOString(),
             };
@@ -387,9 +404,38 @@ auth.post('/request-otp', async (c) => {
               success: true,
               alreadyAuthenticated: true,
               session: sanitizeSession(restored),
-              message: 'Sesi GoBiz berhasil dipulihkan dari profil browser tanpa perlu OTP.',
+              message: 'Sesi GoBiz berhasil dipulihkan dari profil browser.',
             });
           }
+
+          if (state.status === 'success' && state.session?.access_token) {
+            const sessionData: SessionData = {
+              ...(isSameAccount && existingSession ? existingSession : {}),
+              ...state.session,
+              updated_at: new Date().toISOString(),
+            };
+            try {
+              const profile = await client.fetchUserProfile(sessionData);
+              if (profile) {
+                sessionData.merchant_id = profile.merchant_id || sessionData.merchant_id;
+                sessionData.outlet_name = profile.outlet_name || sessionData.outlet_name;
+                sessionData.owner_name = profile.owner_name || sessionData.owner_name;
+                sessionData.phone_number = profile.phone_number || sessionData.phone_number;
+                sessionData.outlet_address = profile.outlet_address || sessionData.outlet_address;
+                sessionData.kyc_status = profile.kyc_status || sessionData.kyc_status;
+                sessionData.features = profile.features || sessionData.features;
+              }
+            } catch {}
+            await manager.saveSession(sessionData);
+            terminateActiveWorker();
+            return c.json({
+              success: true,
+              authenticated: true,
+              session: sanitizeSession(sessionData),
+              message: 'Login GoBiz berhasil.',
+            });
+          }
+
           if (state.status === 'otp_sent') {
             await recordOtpRequest(storage, cleanPhone);
             workerBusy = false;
@@ -399,9 +445,10 @@ auth.post('/request-otp', async (c) => {
               message: 'Kode OTP telah dikirimkan ke nomor ' + cleanPhone,
             });
           }
+
           if (state.status === 'error') {
             terminateActiveWorker();
-            return c.json({ error: state.message || 'Gagal mengirimkan kode OTP' }, 400);
+            return c.json({ error: state.message || 'Gagal melakukan login' }, 400);
           }
         } catch {}
       }
@@ -412,7 +459,7 @@ auth.post('/request-otp', async (c) => {
 
     terminateActiveWorker();
     const detail = lastExitCode !== null && lastExitCode !== 0 ? ` (worker keluar dengan kode ${lastExitCode})` : '';
-    return c.json({ error: `Batas waktu meminta OTP terlampaui${detail}` }, 504);
+    return c.json({ error: `Batas waktu proses login terlampaui${detail}` }, 504);
   } catch (err: any) {
     terminateActiveWorker();
     return c.json({ error: 'Gagal menjalankan worker login: ' + (err.message || 'Error') }, 500);
