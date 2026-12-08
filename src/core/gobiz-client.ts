@@ -288,7 +288,7 @@ export class GoBizClient {
         otpToken: data.otp_token || data.token || '',
         expiry: data.expiry || 720,
         otpLength: data.otp_length || 4,
-        channel: data.channel || data.otp_channels?.[0]?.channel || 'SMS',
+        channel: data.channel || data.otp_channels?.[0]?.channel || 'WHATSAPP',
         deviceId: activeDeviceId,
       };
     } catch (axiosErr: any) {
