@@ -24,6 +24,11 @@ def format_id_phone(phone: str) -> str:
     return f"0{digits}" if digits else ""
 
 
+def format_id_phone_body(phone: str) -> str:
+    digits = re.sub(r"\D", "", phone.strip())
+    return re.sub(r"^(?:62|0)+", "", digits)
+
+
 def parse_jwt_expiry(token: str) -> tuple[Optional[int], Optional[int]]:
     if not token or not isinstance(token, str):
         return None, None
@@ -85,7 +90,7 @@ def build_cookie_header(cookies: list, access_token: str, refresh_token: str) ->
     return header, cookie_map
 
 
-def extract_browser_session(context, page, intercepted: dict, fallback_phone: str) -> Optional[dict]:
+def extract_browser_session(context, page, intercepted: dict, fallback_identifier: str) -> Optional[dict]:
     cookies = context.cookies()
     token_map = {c.get("name"): c.get("value") for c in cookies if c.get("name")}
 
@@ -134,8 +139,8 @@ def extract_browser_session(context, page, intercepted: dict, fallback_phone: st
         ua = None
 
     expires_at, ttl_seconds = compute_expiry_fields(current_acc, expires_in)
-    clean_digits = re.sub(r"^(?:62|0)+", "", re.sub(r"\D", "", fallback_phone or ""))
-    phone_val = f"62{clean_digits}" if clean_digits else None
+    clean_digits = re.sub(r"^(?:62|0)+", "", re.sub(r"\D", "", fallback_identifier or ""))
+    phone_val = f"62{clean_digits}" if clean_digits and "@" not in (fallback_identifier or "") else None
 
     session = {
         "access_token": current_acc,
@@ -148,6 +153,8 @@ def extract_browser_session(context, page, intercepted: dict, fallback_phone: st
     }
     if phone_val:
         session["phone_number"] = phone_val
+    if fallback_identifier and "@" in fallback_identifier:
+        session["email"] = fallback_identifier.strip()
     if ua:
         session["user_agent"] = ua
     return session
@@ -188,6 +195,16 @@ def debug_screenshot(page, path: str) -> None:
             page.screenshot(path=path)
         except Exception:
             pass
+
+
+def accept_cookies_if_present(page) -> None:
+    try:
+        cookie_btn = page.query_selector("#onetrust-accept-btn-handler")
+        if cookie_btn and cookie_btn.is_visible():
+            cookie_btn.click()
+            time.sleep(0.4)
+    except Exception:
+        pass
 
 
 def select_whatsapp_channel(page) -> bool:
@@ -234,10 +251,96 @@ def fill_otp_value(page, otp_code: str) -> None:
         all_inputs[0].fill(otp_code)
 
 
+def run_email_password_login(context, page, intercepted: dict, email: str, password: str, state_file: str) -> None:
+    log("navigating to email login page...")
+    try:
+        page.goto("https://portal.gofoodmerchant.co.id/auth/login/email", wait_until="domcontentloaded", timeout=20000)
+    except Exception as e:
+        log(f"email login goto warning: {e}")
+
+    if "/auth/login" not in page.url:
+        existing_session = extract_browser_session(context, page, intercepted, email)
+        if existing_session:
+            write_state(state_file, {"status": "already_authenticated", "session": existing_session})
+            debug_screenshot(page, "gobiz-login-success.png")
+            return
+
+    accept_cookies_if_present(page)
+
+    try:
+        log("waiting for email input...")
+        email_selector = (
+            "input[type='email'], "
+            "input[name='email'], "
+            "input[name*='email' i], "
+            "input[placeholder*='email' i]"
+        )
+        email_el = page.wait_for_selector(email_selector, state="visible", timeout=15000)
+        email_el.click()
+        email_el.fill(email)
+        time.sleep(0.3)
+
+        lanjut_btn = page.query_selector("button:has-text('Lanjut')")
+        if lanjut_btn:
+            log("clicking Lanjut on email step...")
+            lanjut_btn.click()
+        else:
+            page.keyboard.press("Enter")
+    except Exception as e:
+        write_state(state_file, {"status": "error", "message": f"Gagal mengisi email: {str(e)}"})
+        debug_screenshot(page, "gobiz-login-error.png")
+        return
+
+    try:
+        log("waiting for password input...")
+        password_selector = (
+            "input[type='password'], "
+            "input[name='password'], "
+            "input[name*='password' i], "
+            "input[placeholder*='password' i]"
+        )
+        password_el = page.wait_for_selector(password_selector, state="visible", timeout=15000)
+        password_el.click()
+        password_el.fill(password)
+        time.sleep(0.3)
+
+        masuk_btn = (
+            page.query_selector("button:has-text('Masuk')")
+            or page.query_selector("button[type='submit']")
+        )
+        if masuk_btn:
+            log("clicking Masuk on password step...")
+            masuk_btn.click()
+        else:
+            page.keyboard.press("Enter")
+
+        for _ in range(16):
+            time.sleep(0.5)
+            if intercepted.get("access_token") or "/auth/login" not in page.url:
+                break
+
+        session = extract_browser_session(context, page, intercepted, email)
+        if session:
+            write_state(state_file, {"status": "success", "session": session})
+            debug_screenshot(page, "gobiz-login-success.png")
+            print("LOGIN_SUCCESS", flush=True)
+            return
+
+        err_el = page.query_selector("[role='alert'], .error, .sc-fznZeY, .toast")
+        err_text = err_el.inner_text().strip() if err_el else "Login email/password gagal atau butuh verifikasi tambahan"
+        debug_screenshot(page, "gobiz-login-error.png")
+        write_state(state_file, {"status": "error", "message": err_text})
+    except Exception as e:
+        debug_screenshot(page, "gobiz-login-error.png")
+        write_state(state_file, {"status": "error", "message": f"Kesalahan login password: {str(e)}"})
+
+
 def main():
-    parser = argparse.ArgumentParser(description="GoBiz Camoufox OTP and silent session worker")
-    parser.add_argument("phone", nargs="?", default="")
+    parser = argparse.ArgumentParser(description="GoBiz Camoufox OTP, email/password, and silent session worker")
+    parser.add_argument("identifier", nargs="?", default="")
     parser.add_argument("--phone", dest="phone_flag", default="")
+    parser.add_argument("--email", dest="email_flag", default="")
+    parser.add_argument("--password", dest="password_flag", default="")
     parser.add_argument("--channel", default="whatsapp")
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--command-file", default=DEFAULT_COMMAND_FILE)
@@ -247,12 +350,23 @@ def main():
     state_file = args.state_file
     command_file = args.command_file
     otp_channel = (args.channel or "whatsapp").strip().lower()
-    raw_phone = args.phone_flag or args.phone or ""
-    full_phone = format_id_phone(raw_phone)
 
-    if not args.refresh_only and not full_phone:
-        write_state(state_file, {"status": "error", "message": "Nomor handphone wajib diisi"})
-        return
+    raw_identifier = (args.email_flag or args.phone_flag or args.identifier or "").strip()
+    is_email_mode = bool(args.email_flag) or ("@" in raw_identifier)
+    email_val = raw_identifier if is_email_mode else ""
+    password_val = os.environ.get("KAIGOBIZ_LOGIN_PASSWORD") or args.password_flag or ""
+
+    full_phone = "" if is_email_mode else format_id_phone(raw_identifier)
+    phone_body = "" if is_email_mode else format_id_phone_body(raw_identifier)
+
+    if not args.refresh_only:
+        if is_email_mode:
+            if not email_val or not password_val:
+                write_state(state_file, {"status": "error", "message": "Email dan password wajib diisi"})
+                return
+        elif not full_phone or not phone_body:
+            write_state(state_file, {"status": "error", "message": "Nomor handphone wajib diisi"})
+            return
 
     profile_dir = os.path.join(os.getcwd(), ".camoufox-profile")
     os.makedirs(profile_dir, exist_ok=True)
@@ -263,8 +377,10 @@ def main():
         except Exception:
             pass
 
-    write_state(state_file, {"status": "starting", "pid": os.getpid(), "phone": full_phone, "channel": otp_channel})
-    log(f"starting worker (pid={os.getpid()}, refresh_only={args.refresh_only}, channel={otp_channel})")
+    mode_label = "email_password" if is_email_mode else "otp"
+    target_label = email_val if is_email_mode else full_phone
+    write_state(state_file, {"status": "starting", "pid": os.getpid(), "mode": mode_label, "target": target_label, "channel": otp_channel})
+    log(f"starting worker (pid={os.getpid()}, refresh_only={args.refresh_only}, mode={mode_label}, channel={otp_channel})")
     intercepted = {}
 
     with Camoufox(headless=True, persistent_context=True, user_data_dir=profile_dir) as context:
@@ -328,12 +444,16 @@ def main():
                 write_state(state_file, {"status": "relogin_required", "message": "Sesi browser sudah logout atau kedaluwarsa"})
                 return
 
-            session = extract_browser_session(context, page, intercepted, raw_phone)
+            session = extract_browser_session(context, page, intercepted, raw_identifier)
             if not session:
                 write_state(state_file, {"status": "relogin_required", "message": "Token aktif tidak ditemukan di profil browser"})
                 return
 
             write_state(state_file, {"status": "success", "session": session})
+            return
+
+        if is_email_mode:
+            run_email_password_login(context, page, intercepted, email_val, password_val, state_file)
             return
 
         log("navigating to login page...")
@@ -343,24 +463,29 @@ def main():
             log(f"login goto warning: {e}")
 
         if "/auth/login" not in page.url:
-            existing_session = extract_browser_session(context, page, intercepted, raw_phone)
+            existing_session = extract_browser_session(context, page, intercepted, raw_identifier)
             if existing_session:
                 write_state(state_file, {"status": "already_authenticated", "session": existing_session})
                 debug_screenshot(page, "gobiz-login-success.png")
                 return
 
-        try:
-            cookie_btn = page.query_selector("#onetrust-accept-btn-handler")
-            if cookie_btn and cookie_btn.is_visible():
-                cookie_btn.click()
-                time.sleep(0.4)
-        except Exception:
-            pass
+        accept_cookies_if_present(page)
 
         try:
             log("waiting for phone input...")
-            phone_el = page.wait_for_selector("input[name='phone']", timeout=12000)
-            phone_el.fill(full_phone)
+            phone_selector = (
+                "input[name='phone'], "
+                "input[name*='phone' i], "
+                "input[type='tel'], "
+                "input[inputmode='tel'], "
+                "input[inputmode='numeric'], "
+                "input[placeholder*='812'], "
+                "input[placeholder*='nomor' i], "
+                "input[placeholder*='hp' i]"
+            )
+            phone_el = page.wait_for_selector(phone_selector, state="visible", timeout=15000)
+            phone_el.click()
+            phone_el.fill(phone_body)
             time.sleep(0.3)
 
             if otp_channel != "sms":
@@ -373,13 +498,12 @@ def main():
             else:
                 page.keyboard.press("Enter")
 
-            # Jika pemilih channel muncul setelah klik Lanjut, pilih WhatsApp sekali saja
             time.sleep(1.2)
             if otp_channel != "sms" and not page.query_selector("#auth-otp-input, input[name='otp']"):
                 select_whatsapp_channel(page)
         except Exception as e:
             if "/auth/login" not in page.url:
-                existing_session = extract_browser_session(context, page, intercepted, raw_phone)
+                existing_session = extract_browser_session(context, page, intercepted, raw_identifier)
                 if existing_session:
                     write_state(state_file, {"status": "already_authenticated", "session": existing_session})
                     return
@@ -445,7 +569,7 @@ def main():
                 if intercepted.get("access_token") or "/auth/login" not in page.url:
                     break
 
-            session = extract_browser_session(context, page, intercepted, raw_phone)
+            session = extract_browser_session(context, page, intercepted, raw_identifier)
             if session:
                 write_state(state_file, {"status": "success", "session": session})
                 debug_screenshot(page, "gobiz-login-success.png")
