@@ -337,34 +337,39 @@ function ensureAuthGateContainer(): HTMLElement | null {
   let gate = document.getElementById('gateway-auth-gate');
   if (gate) return gate;
 
-  const anchor =
-    document.querySelector('main') ||
-    document.getElementById('panel-qris')?.parentElement ||
-    document.body;
-
   gate = document.createElement('section');
   gate.id = 'gateway-auth-gate';
-  gate.style.maxWidth = '460px';
-  gate.style.margin = '48px auto';
-  gate.style.padding = '0 16px';
+  gate.style.minHeight = '100vh';
+  gate.style.display = 'flex';
+  gate.style.alignItems = 'center';
+  gate.style.justifyContent = 'center';
+  gate.style.padding = '32px 16px';
+  gate.style.boxSizing = 'border-box';
 
-  if (anchor === document.body) {
-    document.body.appendChild(gate);
-  } else {
-    anchor.parentElement?.insertBefore(gate, anchor);
-  }
+  document.body.prepend(gate);
   return gate;
 }
 
 function setDashboardMainVisible(visible: boolean) {
+  const gate = document.getElementById('gateway-auth-gate');
+  const toastContainer = document.getElementById('toast-container');
+  const apiKeyModal = document.getElementById('api-key-modal');
+
   const mainEl = document.querySelector('main') as HTMLElement | null;
   if (mainEl) {
     mainEl.style.display = visible ? '' : 'none';
-    return;
   }
+
   ['panel-qris', 'panel-transactions', 'panel-session'].forEach((id) => {
-    const el = document.getElementById(id);
+    const el = document.getElementById(id) as HTMLElement | null;
     if (el) el.style.display = visible ? '' : 'none';
+  });
+
+  // Sembunyikan semua child langsung di <body> kecuali auth gate, toast, dan modal
+  Array.from(document.body.children).forEach((child) => {
+    const el = child as HTMLElement;
+    if (el === gate || el === toastContainer || el === apiKeyModal) return;
+    el.style.display = visible ? '' : 'none';
   });
 }
 
