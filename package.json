@@ -2,11 +2,11 @@
   "name": "kaigobiz",
   "version": "1.2.0",
   "description": "High-performance TypeScript GoBiz/GoPay Payment Gateway & Scraper",
-  "main": "dist/server/index.js",
+  "main": "dist/src/server/index.js",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build && tsup src/widget/kaigobiz-widget.ts --format iife --global-name KaiGoBiz --out-dir dist --minify && (cp dist/kaigobiz-widget.global.js dist/kaigobiz.js 2>/dev/null || cp dist/kaigobiz-widget.js dist/kaigobiz.js 2>/dev/null || true)",
-    "start": "node dist/server/index.js",
+    "start": "node dist/src/server/index.js",
     "server": "tsx src/server/index.ts",
     "test": "vitest run"
   },
