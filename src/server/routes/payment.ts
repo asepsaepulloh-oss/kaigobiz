@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { getStorage } from '../../core/storage';
 import { getSessionManager } from '../../core/session-manager';
+import { createUserScopedStorage } from '../../core/user-auth';
+import { GatewayUser } from '../../core/storage/storage.interface';
 import { GoBizClient } from '../../core/gobiz-client';
 import { syncGoBizTransactions } from '../../core/gobiz-sync';
 import { generateDynamicQRIS, generateQRCodeDataURL, inspectQRIS } from '../../core/qris-generator';
@@ -25,8 +27,29 @@ const execFileAsync = promisify(execFile);
 
 const payment = new Hono();
 const storage = getStorage();
-const manager = getSessionManager(storage);
 const client = new GoBizClient();
+
+function resolvePaymentSessionContext(c: any) {
+  const user = c.get?.('currentUser') as GatewayUser | undefined;
+  const sessionId =
+    c.get?.('currentSessionId') ||
+    c.req.header('x-session-id')?.trim() ||
+    c.req.query('sessionId')?.trim() ||
+    user?.activeSessionId ||
+    undefined;
+
+  if (user) {
+    return {
+      syncStorage: createUserScopedStorage(storage, user.id, sessionId),
+      syncManager: getSessionManager(storage, { userId: user.id, sessionId }),
+    };
+  }
+
+  return {
+    syncStorage: storage,
+    syncManager: getSessionManager(storage),
+  };
+}
 
 const FALLBACK_DUMMY_TEMPLATE =
   '00020101021126390013ID.GO-JEK.WWW01189360091430000000005204581253033605802ID5914KAI GOBIZ SHOP6007JAKARTA63045B63';
@@ -289,7 +312,6 @@ payment.post('/create', async (c) => {
     cleanReturnUrl = trimmedReturn;
   }
 
-  // Sweep stale pending orders first so expired rows do not block unique indexes
   await storage.expireStalePendingOrders?.();
 
   const reqUrl = new URL(c.req.url);
@@ -368,7 +390,6 @@ payment.post('/create', async (c) => {
     } catch (err: any) {
       const msg = err?.message || '';
       if (msg.includes('UNIQUE constraint failed')) {
-        // Concurrent request with identical orderId wins the index race
         if (msg.includes('order_id')) {
           const concurrent = storage.getActivePendingOrder
             ? await storage.getActivePendingOrder(cleanOrderId)
@@ -439,6 +460,7 @@ payment.get('/status/:paymentId', async (c) => {
       order.status = 'EXPIRED';
       await storage.savePaymentOrder(order);
     } else {
+      const { syncStorage, syncManager } = resolvePaymentSessionContext(c);
       const orderCreatedAt = new Date(order.createdAt).getTime();
       const usedTxIds = storage.getUsedTransactionIds
         ? await storage.getUsedTransactionIds()
@@ -454,7 +476,7 @@ payment.get('/status/:paymentId', async (c) => {
       if (!matched) {
         try {
           const hoursBack = Math.min(72, Math.max(2, Math.ceil((Date.now() - orderCreatedAt) / 3600_000) + 1));
-          const freshItems = await syncGoBizTransactions(storage, manager, client, {
+          const freshItems = await syncGoBizTransactions(syncStorage, syncManager, client, {
             hoursBack,
             maxPages: 2,
             stopBeforeTimestamp: orderCreatedAt - 60_000,
