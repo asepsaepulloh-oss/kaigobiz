@@ -9,8 +9,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Camoufox dan download browser binary-nya
+# Install Camoufox, dependency sistem Playwright/Firefox, dan binary Camoufox
 RUN pip3 install --no-cache-dir --break-system-packages -U "camoufox[geoip]" \
+    && python3 -m playwright install-deps \
     && python3 -m camoufox fetch
 
 # Install dependensi Node.js dan build aplikasi
