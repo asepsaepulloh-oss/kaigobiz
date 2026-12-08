@@ -29,8 +29,25 @@ const payment = new Hono();
 const storage = getStorage();
 const client = new GoBizClient();
 
-function resolvePaymentSessionContext(c: any) {
-  const user = c.get?.('currentUser') as GatewayUser | undefined;
+function extractApiKey(c: any): string {
+  const headerKey = c.req.header('X-API-Key')?.trim();
+  if (headerKey) return headerKey;
+  const authHeader = c.req.header('Authorization')?.trim() || '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+async function resolvePaymentSessionContext(c: any) {
+  let user = c.get?.('currentUser') as GatewayUser | undefined;
+  if (!user) {
+    const apiKey = extractApiKey(c);
+    if (apiKey && storage.getUserByApiKey) {
+      user = (await storage.getUserByApiKey(apiKey)) || undefined;
+    }
+  }
+
   const sessionId =
     c.get?.('currentSessionId') ||
     c.req.header('x-session-id')?.trim() ||
@@ -40,12 +57,16 @@ function resolvePaymentSessionContext(c: any) {
 
   if (user) {
     return {
+      user,
+      sessionId,
       syncStorage: createUserScopedStorage(storage, user.id, sessionId),
       syncManager: getSessionManager(storage, { userId: user.id, sessionId }),
     };
   }
 
   return {
+    user: undefined,
+    sessionId: undefined,
     syncStorage: storage,
     syncManager: getSessionManager(storage),
   };
@@ -54,19 +75,60 @@ function resolvePaymentSessionContext(c: any) {
 const FALLBACK_DUMMY_TEMPLATE =
   '00020101021126390013ID.GO-JEK.WWW01189360091430000000005204581253033605802ID5914KAI GOBIZ SHOP6007JAKARTA63045B63';
 
-async function getActiveTemplate(): Promise<string> {
-  const config = await getCachedConfigAsync(storage);
-  if (config.staticQrisTemplate && config.staticQrisTemplate.trim()) {
-    return config.staticQrisTemplate.trim();
+function buildTemplateConfigKeys(user?: GatewayUser, sessionId?: string): string[] {
+  const keys: string[] = [];
+  if (user?.id) {
+    if (sessionId) {
+      keys.push(`user:${user.id}:session:${sessionId}:staticQrisTemplate`);
+    }
+    keys.push(`user:${user.id}:staticQrisTemplate`);
+  } else {
+    keys.push('staticQrisTemplate');
   }
-  if (process.env.STATIC_QRIS_TEMPLATE && process.env.STATIC_QRIS_TEMPLATE.trim()) {
+  return keys;
+}
+
+async function getActiveTemplate(user?: GatewayUser, sessionId?: string): Promise<string> {
+  const rawConfig = storage.getConfig ? await storage.getConfig() : await getCachedConfigAsync(storage);
+  const candidateKeys = buildTemplateConfigKeys(user, sessionId);
+
+  for (const key of candidateKeys) {
+    const val = rawConfig?.[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+
+  // Untuk mode global (non-user) tetap dukung env var
+  if (!user && process.env.STATIC_QRIS_TEMPLATE && process.env.STATIC_QRIS_TEMPLATE.trim()) {
     return process.env.STATIC_QRIS_TEMPLATE.trim();
   }
+
   return FALLBACK_DUMMY_TEMPLATE;
 }
 
+async function saveActiveTemplate(template: string, user?: GatewayUser, sessionId?: string): Promise<void> {
+  if (user?.id) {
+    const patch: Record<string, string> = {
+      [`user:${user.id}:staticQrisTemplate`]: template,
+    };
+    if (sessionId) {
+      patch[`user:${user.id}:session:${sessionId}:staticQrisTemplate`] = template;
+    }
+    if (storage.setConfig) {
+      await storage.setConfig(patch);
+    } else {
+      await setStoredConfig(storage, patch);
+    }
+    return;
+  }
+
+  await setStoredConfig(storage, { staticQrisTemplate: template });
+}
+
 payment.get('/template', async (c) => {
-  const template = await getActiveTemplate();
+  const { user, sessionId } = await resolvePaymentSessionContext(c);
+  const template = await getActiveTemplate(user, sessionId);
   const isDefault = template === FALLBACK_DUMMY_TEMPLATE;
   const details = inspectQRIS(template);
 
@@ -74,11 +136,14 @@ payment.get('/template', async (c) => {
     success: true,
     template,
     isDefault,
+    scope: user ? { userId: user.id, sessionId: sessionId || null } : { mode: 'global' },
     details,
   });
 });
 
 payment.post('/template', async (c) => {
+  const { user, sessionId } = await resolvePaymentSessionContext(c);
+
   let body: any;
   try {
     body = await c.req.json();
@@ -97,14 +162,15 @@ payment.post('/template', async (c) => {
     return c.json({ error: 'Format QRIS tidak valid. Pastikan string berstandar EMVCo QRIS (diawali 000201...)' }, 400);
   }
 
-  await setStoredConfig(storage, { staticQrisTemplate: cleanTemplate });
+  await saveActiveTemplate(cleanTemplate, user, sessionId);
 
   return c.json({
     success: true,
     template: cleanTemplate,
     isDefault: cleanTemplate === FALLBACK_DUMMY_TEMPLATE,
+    scope: user ? { userId: user.id, sessionId: sessionId || null } : { mode: 'global' },
     details,
-    message: 'Template QRIS merchant berhasil disimpan dan diaktifkan.',
+    message: 'Template QRIS merchant berhasil disimpan untuk profil aktif.',
   });
 });
 
@@ -256,6 +322,8 @@ function formatReusedOrderResponse(existing: PaymentOrder, origin: string) {
 }
 
 payment.post('/create', async (c) => {
+  const { user, sessionId } = await resolvePaymentSessionContext(c);
+
   let body: any;
   try {
     body = await c.req.json();
@@ -360,7 +428,7 @@ payment.post('/create', async (c) => {
     uniqueCode = allocated.uniqueCode;
   }
 
-  const activeTemplate = await getActiveTemplate();
+  const activeTemplate = await getActiveTemplate(user, sessionId);
   const paymentId = 'pay_' + crypto.randomBytes(12).toString('hex');
   const qrisString = generateDynamicQRIS(activeTemplate, finalAmount);
   const qrisQrUrl = await generateQRCodeDataURL(qrisString);
@@ -460,7 +528,7 @@ payment.get('/status/:paymentId', async (c) => {
       order.status = 'EXPIRED';
       await storage.savePaymentOrder(order);
     } else {
-      const { syncStorage, syncManager } = resolvePaymentSessionContext(c);
+      const { syncStorage, syncManager } = await resolvePaymentSessionContext(c);
       const orderCreatedAt = new Date(order.createdAt).getTime();
       const usedTxIds = storage.getUsedTransactionIds
         ? await storage.getUsedTransactionIds()
